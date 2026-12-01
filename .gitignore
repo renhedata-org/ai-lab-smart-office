@@ -10,3 +10,10 @@ dist/
 next-env.d.ts
 tsconfig.tsbuildinfo
 .DS_Store
+.env
+.env.*
+!.env.example
+apps/office-monitor/data/
+apps/office-monitor/models/
+apps/office-monitor/frontend/node_modules/
+apps/office-monitor/frontend/dist/

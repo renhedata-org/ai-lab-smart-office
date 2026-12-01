@@ -1,0 +1,435 @@
+import { Expand, RefreshCw, Save, Users, Volume2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { LineChart, type LineChartSeries } from "@/components/charts/line-chart";
+import { AnimatedBadge } from "@/components/motion/animated-badge";
+import { AnimatedNumber } from "@/components/motion/animated-number";
+import { Button } from "@/components/motion/button/base";
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/motion/card";
+import {
+  CenterMorphModal,
+  CenterMorphModalContent,
+} from "@/components/motion/center-morph-modal";
+import { Input } from "@/components/motion/input";
+import { Switch } from "@/components/motion/switch";
+import {
+  api,
+  formatTimeShort,
+  type ChannelItem,
+  type DashboardData,
+  type DetectionBox,
+} from "@/lib/api";
+
+interface OverviewPanelProps {
+  dashboard: DashboardData;
+  snapshotNonce: number;
+  onReload: () => Promise<void>;
+  onToast: (title: string, status?: "info" | "success" | "error") => void;
+}
+
+function BoxesSvg({ boxes, visible }: { boxes: DetectionBox[]; visible: boolean }) {
+  if (!visible || !boxes.length) return null;
+  return (
+    <svg
+      className="pointer-events-none absolute inset-0 h-full w-full"
+      viewBox="0 0 1000 1000"
+      preserveAspectRatio="none"
+    >
+      {boxes.map((b, idx) => {
+        const x = Math.round(b.x1 * 1000);
+        const y = Math.round(b.y1 * 1000);
+        const w = Math.max(6, Math.round((b.x2 - b.x1) * 1000));
+        const h = Math.max(6, Math.round((b.y2 - b.y1) * 1000));
+        const label = `${Math.round((b.conf || 0) * 100)}%`;
+        return (
+          <g key={idx}>
+            <rect
+              x={x}
+              y={y}
+              width={w}
+              height={h}
+              fill="rgba(16, 185, 129, 0.14)"
+              stroke="#10b981"
+              strokeWidth={4}
+              rx={6}
+            />
+            <rect x={x} y={Math.max(0, y - 26)} width={56} height={24} fill="#10b981" rx={4} />
+            <text
+              x={x + 7}
+              y={Math.max(17, y - 8)}
+              fill="#051b11"
+              fontSize={16}
+              fontWeight={700}
+            >
+              {label}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+function ChannelCard({
+  channel,
+  snapshotNonce,
+  showBoxes,
+  onOpenModal,
+  onReload,
+  onToast,
+}: {
+  channel: ChannelItem;
+  snapshotNonce: number;
+  showBoxes: boolean;
+  onOpenModal: (ch: ChannelItem) => void;
+  onReload: () => Promise<void>;
+  onToast: (title: string, status?: "info" | "success" | "error") => void;
+}) {
+  const [name, setName] = useState(channel.name);
+  const [zone, setZone] = useState(channel.zone);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setName(channel.name);
+    setZone(channel.zone);
+  }, [channel.name, channel.zone]);
+
+  const audioBadge =
+    channel.audio_state === "listening"
+      ? { label: "拾音监听中", status: "success" as const }
+      : channel.audio_state === "connecting" || channel.audio_state === "reconnecting"
+        ? { label: "音频重连中", status: "warning" as const }
+        : { label: "音频已关闭", status: "neutral" as const };
+
+  const handleSaveMeta = async () => {
+    setSaving(true);
+    try {
+      await api.patchChannel(channel.channel_id, {
+        name: name.trim() || channel.name,
+        zone: zone.trim() || channel.zone,
+      });
+      await onReload();
+      onToast(`通道 D${channel.channel_id} 已保存`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "保存失败", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggle = async (field: "count_enabled" | "audio_enabled", val: boolean) => {
+    try {
+      await api.patchChannel(channel.channel_id, { [field]: val });
+      await onReload();
+      onToast(`通道 D${channel.channel_id} 配置已更新`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "更新失败", "error");
+    }
+  };
+
+  return (
+    <Card size="compact" className="overflow-hidden border-border bg-card">
+      <div
+        role="button"
+        tabIndex={0}
+        onClick={() => onOpenModal(channel)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            onOpenModal(channel);
+          }
+        }}
+        className="group relative aspect-video w-full cursor-pointer overflow-hidden bg-black/80"
+      >
+        <img
+          src={`/api/channels/${channel.channel_id}/snapshot.jpg?t=${snapshotNonce}`}
+          alt={channel.name}
+          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+          loading="lazy"
+        />
+        <BoxesSvg boxes={channel.boxes} visible={showBoxes} />
+        <div className="absolute top-2 left-2 flex items-center gap-1.5">
+          <span className="rounded-md bg-black/75 px-2 py-0.5 text-xs font-semibold text-white">
+            D{channel.channel_id}
+          </span>
+        </div>
+        <div className="absolute top-2 right-2 flex items-center gap-1.5">
+          <span className="rounded-full border border-primary/50 bg-black/80 px-2.5 py-0.5 text-xs font-semibold text-white">
+            {channel.count} 人{channel.count_enabled ? "" : " (未计入)"}
+          </span>
+        </div>
+        <div className="absolute right-2 bottom-2 rounded-md bg-black/65 p-1 text-white opacity-0 transition-opacity group-hover:opacity-100">
+          <Expand className="size-3.5" />
+        </div>
+      </div>
+
+      <CardContent className="space-y-3 pt-1">
+        <div className="flex items-center gap-1.5">
+          <Input
+            aria-label={`通道 D${channel.channel_id} 名称`}
+            value={name}
+            onChange={setName}
+            className="min-w-0 flex-1"
+            classNames={{ field: "h-8 rounded-lg px-2.5 text-xs" }}
+          />
+          <Input
+            aria-label={`通道 D${channel.channel_id} 区域`}
+            value={zone}
+            onChange={setZone}
+            className="w-20 shrink-0"
+            classNames={{ field: "h-8 rounded-lg px-2 text-xs" }}
+          />
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={saving}
+            onClick={handleSaveMeta}
+            className="h-8 shrink-0 rounded-lg px-2.5"
+          >
+            <Save className="size-3.5" />
+            保存
+          </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+          <label className="flex items-center gap-1.5">
+            <Switch
+              checked={channel.count_enabled}
+              onCheckedChange={(v) => handleToggle("count_enabled", v)}
+              ariaLabel={`D${channel.channel_id} 计入人数`}
+              className="scale-75 origin-left"
+            />
+            <span>计入人数</span>
+          </label>
+          <label className="flex items-center gap-1.5">
+            <Switch
+              checked={channel.audio_enabled}
+              onCheckedChange={(v) => handleToggle("audio_enabled", v)}
+              ariaLabel={`D${channel.channel_id} 语音与录音`}
+              className="scale-75 origin-left"
+            />
+            <span>拾音录音</span>
+          </label>
+          <AnimatedBadge status={audioBadge.status} size="sm">
+            {audioBadge.label}
+          </AnimatedBadge>
+        </div>
+
+        {channel.vision_error && (
+          <p className="text-xs text-destructive">画面异常: {channel.vision_error}</p>
+        )}
+      </CardContent>
+    </Card>
+  );
+}
+
+export function OverviewPanel({
+  dashboard,
+  snapshotNonce,
+  onReload,
+  onToast,
+}: OverviewPanelProps) {
+  const [showBoxes, setShowBoxes] = useState(true);
+  const [modalChannel, setModalChannel] = useState<ChannelItem | null>(null);
+  const [modalLiveTick, setModalLiveTick] = useState(0);
+
+  const chartData = useMemo(() => {
+    const history = dashboard.occupancy_history || [];
+    // Downsample evenly if > 80 points so x-axis remains crisp
+    const step = history.length > 80 ? Math.ceil(history.length / 80) : 1;
+    const sampled = history.filter((_, idx) => idx % step === 0 || idx === history.length - 1);
+    const categories = sampled.map((s) => formatTimeShort(s.sampled_at));
+    const series: LineChartSeries[] = [
+      {
+        id: "total",
+        name: "在岗总人数",
+        color: "var(--primary)",
+        values: sampled.map((s) => s.total_count),
+      },
+    ];
+    return { categories, series };
+  }, [dashboard.occupancy_history]);
+
+  const activeModalChannel = useMemo(() => {
+    if (!modalChannel) return null;
+    return dashboard.channels.find((c) => c.channel_id === modalChannel.channel_id) ?? modalChannel;
+  }, [dashboard.channels, modalChannel]);
+
+  return (
+    <div className="space-y-6 p-4 md:p-6">
+      {/* KPI Cards */}
+      <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <Card size="compact" className="border-primary/40 bg-primary/5">
+          <CardHeader>
+            <CardDescription>当前办公室总人数</CardDescription>
+            <CardTitle className="text-3xl font-bold">
+              <AnimatedNumber value={dashboard.current_total} /> 人
+            </CardTitle>
+            <CardAction>
+              <Users className="size-5 text-primary" />
+            </CardAction>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            已计入 {dashboard.counted_channels} 路通道 · 更新于 {formatTimeShort(dashboard.last_poll_at)}
+          </CardContent>
+        </Card>
+
+        <Card size="compact">
+          <CardHeader>
+            <CardDescription>今日人数峰值 / 平均</CardDescription>
+            <CardTitle className="text-3xl font-bold">
+              <AnimatedNumber value={dashboard.peak_count} /> /{" "}
+              <AnimatedNumber
+                value={dashboard.avg_count}
+                format={(n) => n.toFixed(1)}
+              />
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            当日共 {dashboard.occupancy_history.length} 次采样（每 {dashboard.poll_interval_seconds} 秒）
+          </CardContent>
+        </Card>
+
+        <Card size="compact">
+          <CardHeader>
+            <CardDescription>今日对话 / 录音片段</CardDescription>
+            <CardTitle className="text-3xl font-bold">
+              <AnimatedNumber value={dashboard.transcript_count} /> /{" "}
+              <AnimatedNumber value={dashboard.recording_count} />
+            </CardTitle>
+            <CardAction>
+              <Volume2 className="size-5 text-emerald-500" />
+            </CardAction>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            已开启 {dashboard.audio_active_channels} 路实时拾音与 MP3 录音
+          </CardContent>
+        </Card>
+
+        <Card size="compact">
+          <CardHeader>
+            <CardDescription>本地 AI 引擎状态</CardDescription>
+            <CardTitle className="text-base font-semibold">
+              {dashboard.system.yolo_loaded ? "YOLO11s 就绪" : "YOLO 异常"} ·{" "}
+              {dashboard.system.asr?.reachable ? "FunASR-Nano 在线" : "ASR 离线"}
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="text-xs text-muted-foreground">
+            模型：{dashboard.system.asr?.model || "Fun-ASR-Nano-2512"} +{" "}
+            {dashboard.system.llm?.model || "vLLM"}
+          </CardContent>
+        </Card>
+      </section>
+
+      {/* Occupancy Trend LineChart */}
+      <Card>
+        <CardHeader>
+          <div>
+            <CardTitle>今日人数变化趋势</CardTitle>
+            <CardDescription>基于海康 NVR 定时抓图与纯 CPU YOLO11s 实时统计</CardDescription>
+          </div>
+          <CardAction>
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <Switch checked={showBoxes} onCheckedChange={setShowBoxes} ariaLabel="显示人形检测框" />
+              <span>显示人形检测框</span>
+            </label>
+          </CardAction>
+        </CardHeader>
+        <CardContent>
+          {chartData.categories.length > 0 ? (
+            <LineChart
+              series={chartData.series}
+              categories={chartData.categories}
+              variant="area"
+              curve="monotone"
+              label="今日办公室在岗人数趋势"
+              formatValue={(v) => `${Math.round(v)} 人`}
+              formatTick={(v) => `${Math.round(v)}`}
+            />
+          ) : (
+            <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-border text-sm text-muted-foreground">
+              当日暂无人数采样记录
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* 8 Channels Grid */}
+      <section className="space-y-3">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="text-base font-semibold">8 路监控通道状态与区域配置</h2>
+          <span className="text-xs text-muted-foreground">
+            点击画面可放大；关闭重复视角镜头的「计入人数」可避免重复统计
+          </span>
+        </div>
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          {dashboard.channels.map((ch) => (
+            <ChannelCard
+              key={ch.channel_id}
+              channel={ch}
+              snapshotNonce={snapshotNonce}
+              showBoxes={showBoxes}
+              onOpenModal={(item) => {
+                setModalChannel(item);
+                setModalLiveTick(Date.now());
+              }}
+              onReload={onReload}
+              onToast={onToast}
+            />
+          ))}
+        </div>
+      </section>
+
+      {/* Enlarged Snapshot Modal */}
+      <CenterMorphModal
+        open={activeModalChannel !== null}
+        onOpenChange={(open) => {
+          if (!open) setModalChannel(null);
+        }}
+      >
+        <CenterMorphModalContent ariaLabel="通道高清实时画面" className="max-w-4xl">
+          {activeModalChannel && (
+            <div className="space-y-3 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 pr-10">
+                <div>
+                  <h3 className="text-base font-semibold">
+                    D{activeModalChannel.channel_id} · {activeModalChannel.name} ({activeModalChannel.zone})
+                  </h3>
+                  <p className="text-xs text-muted-foreground">
+                    当前识别 {activeModalChannel.count} 人 · 耗时 {activeModalChannel.inference_ms || 0} ms
+                  </p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => setModalLiveTick(Date.now())}
+                  >
+                    <RefreshCw className="size-3.5" />
+                    刷新高清图
+                  </Button>
+                </div>
+              </div>
+              <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-black">
+                <img
+                  src={`/api/channels/${activeModalChannel.channel_id}/snapshot.jpg?live=1&t=${modalLiveTick}`}
+                  alt={activeModalChannel.name}
+                  className="h-full w-full object-contain"
+                />
+                <BoxesSvg boxes={activeModalChannel.boxes} visible={showBoxes} />
+              </div>
+            </div>
+          )}
+        </CenterMorphModalContent>
+      </CenterMorphModal>
+    </div>
+  );
+}

@@ -1,0 +1,971 @@
+"""Background workers: occupancy polling, live RTSP audio ASR, backfill jobs, and SSE bus."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import subprocess
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from .asr import ASREngine
+from .config import Settings
+from .db import Database
+from .nvr import AUDIO_FILTER_CHAIN, NVRClient, parse_nvr_timestamp
+from .summarizer import DailySummarizer
+from .vision import PeopleDetector
+
+logger = logging.getLogger(__name__)
+
+_RTSP_CRED_RE = re.compile(r"rtsp://[^@\s]+@")
+
+
+def _redact_creds(text: str) -> str:
+    return _RTSP_CRED_RE.sub("rtsp://***@", text or "")
+
+
+class EventBus:
+    """Thread-safe SSE fan-out hub bridging worker threads and async HTTP responses."""
+
+    def __init__(self) -> None:
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._lock = threading.Lock()
+        self._subscribers: set[asyncio.Queue] = set()
+
+    def attach_loop(self, loop: asyncio.AbstractEventLoop) -> None:
+        self._loop = loop
+
+    def subscribe(self) -> asyncio.Queue:
+        q: asyncio.Queue = asyncio.Queue(maxsize=100)
+        with self._lock:
+            self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: asyncio.Queue) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def publish(self, event_type: str, data: dict[str, Any]) -> None:
+        if self._loop is None or self._loop.is_closed():
+            return
+        msg = {"event": event_type, "data": data}
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            self._loop.call_soon_threadsafe(self._try_put, q, msg)
+
+    @staticmethod
+    def _try_put(q: asyncio.Queue, msg: dict[str, Any]) -> None:
+        if q.full():
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            q.put_nowait(msg)
+        except asyncio.QueueFull:
+            pass
+
+
+class MonitorOrchestrator:
+    """Coordinates NVR snapshot counting, live RTSP audio transcription, backfill, and AI summaries."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        nvr: NVRClient,
+        detector: PeopleDetector,
+        asr: ASREngine,
+        summarizer: DailySummarizer,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.nvr = nvr
+        self.detector = detector
+        self.asr = asr
+        self.summarizer = summarizer
+        self.events = EventBus()
+
+        self._stop_event = threading.Event()
+        self._poll_trigger = threading.Event()
+        self._poll_lock = threading.Lock()
+
+        # In-memory snapshot & detection cache
+        self._cache_lock = threading.Lock()
+        self.latest_snapshots: dict[int, bytes] = {}
+        self.latest_detections: dict[int, dict[str, Any]] = {}
+        self.latest_poll_at: str = ""
+        self.channel_errors: dict[int, str] = {}
+
+        # Live audio worker registry: channel_id -> (stop_event, thread)
+        self._audio_lock = threading.Lock()
+        self._audio_workers: dict[int, tuple[threading.Event, threading.Thread]] = {}
+        self.audio_status: dict[int, dict[str, Any]] = {
+            ch: {"state": "stopped", "last_audio_at": "", "last_error": ""}
+            for ch in settings.channel_ids
+        }
+
+        # Active backfill tracking
+        self._backfill_lock = threading.Lock()
+        self._backfill_stops: dict[str, threading.Event] = {}
+
+        self._occupancy_thread: threading.Thread | None = None
+        self._scheduler_thread: threading.Thread | None = None
+
+    def start(self, loop: asyncio.AbstractEventLoop) -> None:
+        self.events.attach_loop(loop)
+        self._stop_event.clear()
+
+        self._occupancy_thread = threading.Thread(
+            target=self._occupancy_loop, name="occupancy-poller", daemon=True
+        )
+        self._occupancy_thread.start()
+
+        self._scheduler_thread = threading.Thread(
+            target=self._scheduler_loop, name="summary-scheduler", daemon=True
+        )
+        self._scheduler_thread.start()
+
+        if self.settings.audio_live_enabled:
+            self.sync_audio_workers()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._poll_trigger.set()
+
+        with self._audio_lock:
+            for ch, (ev, _) in list(self._audio_workers.items()):
+                ev.set()
+            workers = list(self._audio_workers.values())
+            self._audio_workers.clear()
+
+        for _, th in workers:
+            th.join(timeout=4)
+
+        with self._backfill_lock:
+            for ev in self._backfill_stops.values():
+                ev.set()
+
+        if self._occupancy_thread:
+            self._occupancy_thread.join(timeout=4)
+        if self._scheduler_thread:
+            self._scheduler_thread.join(timeout=4)
+
+    # ------------------------------------------------------------------
+    # Occupancy polling
+    # ------------------------------------------------------------------
+    def _occupancy_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                self.poll_occupancy_once()
+            except Exception as exc:
+                logger.exception("Occupancy poll error: %s", exc)
+            self._poll_trigger.wait(timeout=self.settings.poll_interval_seconds)
+            self._poll_trigger.clear()
+
+    def trigger_poll_now(self) -> dict[str, Any]:
+        return self.poll_occupancy_once()
+
+    def poll_occupancy_once(self) -> dict[str, Any]:
+        with self._poll_lock:
+            channels = self.db.list_channels()
+            channel_ids = [c["channel_id"] for c in channels]
+            count_enabled_map = {c["channel_id"]: c["count_enabled"] for c in channels}
+
+            snapshots: dict[int, bytes] = {}
+            fetch_errors: dict[int, str] = {}
+
+            def _fetch(ch: int) -> tuple[int, bytes | None, str]:
+                try:
+                    return ch, self.nvr.fetch_snapshot(ch), ""
+                except Exception as exc:
+                    return ch, None, str(exc)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for ch, jpg, err in pool.map(_fetch, channel_ids):
+                    if jpg is not None:
+                        snapshots[ch] = jpg
+                    else:
+                        fetch_errors[ch] = err
+
+            now_dt = datetime.now(self.settings.tz)
+            sampled_at = now_dt.isoformat(timespec="seconds")
+            date_str = now_dt.strftime("%Y-%m-%d")
+
+            channel_counts: dict[str, int] = {}
+            detections: dict[str, Any] = {}
+            total_count = 0
+
+            for ch in channel_ids:
+                jpg = snapshots.get(ch)
+                if jpg is None:
+                    err = fetch_errors.get(ch, "抓图失败")
+                    with self._cache_lock:
+                        self.channel_errors[ch] = err
+                        prev = self.latest_detections.get(ch)
+                    channel_counts[str(ch)] = prev["count"] if prev else 0
+                    detections[str(ch)] = prev or {
+                        "count": 0,
+                        "boxes": [],
+                        "inference_ms": 0,
+                        "error": err,
+                    }
+                    continue
+
+                try:
+                    det = self.detector.detect_jpeg(jpg)
+                    det["sampled_at"] = sampled_at
+                    det["error"] = ""
+                    with self._cache_lock:
+                        self.latest_snapshots[ch] = jpg
+                        self.latest_detections[ch] = det
+                        self.channel_errors[ch] = ""
+                    channel_counts[str(ch)] = det["count"]
+                    detections[str(ch)] = det
+                    if count_enabled_map.get(ch, True):
+                        total_count += det["count"]
+                except Exception as exc:
+                    err = str(exc)
+                    with self._cache_lock:
+                        self.latest_snapshots[ch] = jpg
+                        self.channel_errors[ch] = err
+                    channel_counts[str(ch)] = 0
+                    detections[str(ch)] = {
+                        "count": 0,
+                        "boxes": [],
+                        "inference_ms": 0,
+                        "error": err,
+                    }
+
+            with self._cache_lock:
+                self.latest_poll_at = sampled_at
+
+            self.db.insert_occupancy_sample(
+                sampled_at=sampled_at,
+                date_str=date_str,
+                total_count=total_count,
+                channel_counts=channel_counts,
+                detections=detections,
+            )
+
+            payload = {
+                "sampled_at": sampled_at,
+                "date_str": date_str,
+                "total_count": total_count,
+                "channel_counts": channel_counts,
+            }
+            self.events.publish("occupancy", payload)
+            return payload
+
+    def get_snapshot(self, channel_id: int, live: bool = False) -> bytes:
+        if not live:
+            with self._cache_lock:
+                cached = self.latest_snapshots.get(channel_id)
+            if cached:
+                return cached
+        jpg = self.nvr.fetch_snapshot(channel_id)
+        with self._cache_lock:
+            self.latest_snapshots[channel_id] = jpg
+        return jpg
+
+    def get_live_channel_state(self) -> dict[int, dict[str, Any]]:
+        with self._cache_lock:
+            dets = {k: dict(v) for k, v in self.latest_detections.items()}
+            errs = dict(self.channel_errors)
+            poll_at = self.latest_poll_at
+        out: dict[int, dict[str, Any]] = {}
+        for ch in self.settings.channel_ids:
+            det = dets.get(ch) or {"count": 0, "boxes": [], "inference_ms": 0, "error": errs.get(ch, "")}
+            audio = self.audio_status.get(ch) or {"state": "stopped", "last_audio_at": "", "last_error": ""}
+            out[ch] = {
+                "detection": det,
+                "audio": dict(audio),
+                "has_snapshot": ch in self.latest_snapshots,
+                "last_poll_at": poll_at,
+            }
+        return out
+
+    # ------------------------------------------------------------------
+    # Live RTSP audio ASR workers
+    # ------------------------------------------------------------------
+    def sync_audio_workers(self) -> None:
+        """Ensure live audio workers match current DB channel audio_enabled flags."""
+        if not self.settings.audio_live_enabled or not self.asr.loaded or self._stop_event.is_set():
+            return
+
+        channels = self.db.list_channels()
+        desired_on = {c["channel_id"] for c in channels if c["audio_enabled"]}
+
+        with self._audio_lock:
+            # Stop disabled channels
+            for ch in list(self._audio_workers.keys()):
+                if ch not in desired_on:
+                    ev, th = self._audio_workers.pop(ch)
+                    ev.set()
+                    self.audio_status[ch] = {
+                        "state": "stopped",
+                        "last_audio_at": self.audio_status.get(ch, {}).get("last_audio_at", ""),
+                        "last_error": "",
+                    }
+                    logger.info("Stopped live audio worker for D%s", ch)
+
+            # Start newly enabled channels with 0.5s stagger
+            to_start = [ch for ch in sorted(desired_on) if ch not in self._audio_workers]
+
+        for idx, ch in enumerate(to_start):
+            if self._stop_event.is_set():
+                break
+            if idx > 0:
+                time.sleep(0.5)
+            with self._audio_lock:
+                if ch in self._audio_workers:
+                    continue
+                ev = threading.Event()
+                th = threading.Thread(
+                    target=self._audio_worker_loop,
+                    args=(ch, ev),
+                    name=f"audio-d{ch}",
+                    daemon=True,
+                )
+                self._audio_workers[ch] = (ev, th)
+                self.audio_status[ch] = {
+                    "state": "connecting",
+                    "last_audio_at": self.audio_status.get(ch, {}).get("last_audio_at", ""),
+                    "last_error": "",
+                }
+                th.start()
+
+    def _audio_worker_loop(self, channel_id: int, ch_stop: threading.Event) -> None:
+        backoff = 2.0
+        chunk_samples = 512
+        chunk_bytes = chunk_samples * 4
+
+        while not self._stop_event.is_set() and not ch_stop.is_set():
+            rtsp_url = self.nvr.build_live_rtsp_url(channel_id, substream=True)
+            cmd = [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-rtsp_transport",
+                "tcp",
+                "-timeout",
+                "10000000",
+                "-i",
+                rtsp_url,
+                "-vn",
+                "-af",
+                AUDIO_FILTER_CHAIN,
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ]
+            proc: subprocess.Popen | None = None
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                )
+                vad = self.asr.create_vad()
+                self.audio_status[channel_id] = {
+                    "state": "listening",
+                    "last_audio_at": self.audio_status.get(channel_id, {}).get("last_audio_at", ""),
+                    "last_error": "",
+                }
+                backoff = 2.0
+
+                assert proc.stdout is not None
+                rec_chunks: list[np.ndarray] = []
+                rec_samples = 0
+                rec_start_dt = datetime.now(self.settings.tz)
+                seg_limit_samples = self.settings.recording_segment_seconds * 16000
+
+                while not self._stop_event.is_set() and not ch_stop.is_set():
+                    buf = proc.stdout.read(chunk_bytes)
+                    if not buf or len(buf) < chunk_bytes:
+                        break
+                    samples = np.frombuffer(buf, dtype=np.float32)
+                    if not np.all(np.isfinite(samples)) or float(np.max(np.abs(samples))) > 1.5:
+                        continue
+                    clean_chunk = np.ascontiguousarray(samples, dtype=np.float32)
+                    vad.accept_waveform(clean_chunk)
+
+                    if self.settings.recordings_enabled:
+                        now_rec_dt = datetime.now(self.settings.tz)
+                        if rec_chunks and now_rec_dt.strftime("%Y-%m-%d") != rec_start_dt.strftime("%Y-%m-%d"):
+                            self._flush_continuous_async(
+                                channel_id, rec_start_dt, now_rec_dt, rec_chunks, source="live"
+                            )
+                            rec_chunks = []
+                            rec_samples = 0
+                            rec_start_dt = now_rec_dt
+                        rec_chunks.append(clean_chunk.copy())
+                        rec_samples += clean_chunk.size
+                        if rec_samples >= seg_limit_samples:
+                            self._flush_continuous_async(
+                                channel_id, rec_start_dt, now_rec_dt, rec_chunks, source="live"
+                            )
+                            rec_chunks = []
+                            rec_samples = 0
+                            rec_start_dt = now_rec_dt
+
+                    while not vad.empty():
+                        seg = vad.front
+                        vad.pop()
+                        seg_samples = np.asarray(seg.samples, dtype=np.float32)
+                        duration_sec = float(seg_samples.size) / 16000.0
+                        end_dt = datetime.now(self.settings.tz) - timedelta(seconds=0.5)
+                        start_dt = end_dt - timedelta(seconds=duration_sec)
+
+                        text, rms, wav_bytes = self.asr.transcribe_samples(seg_samples, 16000)
+                        if not text:
+                            continue
+
+                        audio_path = self._save_speech_clip(
+                            start_dt.strftime("%Y-%m-%d"), channel_id, start_dt, wav_bytes
+                        )
+                        ch_info = self.db.get_channel(channel_id)
+                        ch_name = ch_info["name"] if ch_info else f"通道 D{channel_id}"
+                        row = self.db.insert_transcript_dedup(
+                            channel_id=channel_id,
+                            channel_name=ch_name,
+                            date_str=start_dt.strftime("%Y-%m-%d"),
+                            start_time=start_dt.isoformat(timespec="seconds"),
+                            end_time=end_dt.isoformat(timespec="seconds"),
+                            duration_sec=duration_sec,
+                            text=text,
+                            source="live",
+                            audio_rms=rms,
+                            audio_path=audio_path,
+                        )
+                        now_iso = datetime.now(self.settings.tz).isoformat(timespec="seconds")
+                        self.audio_status[channel_id] = {
+                            "state": "listening",
+                            "last_audio_at": now_iso,
+                            "last_error": "",
+                        }
+                        if row:
+                            self.events.publish("transcript", row)
+
+                if self.settings.recordings_enabled and rec_chunks:
+                    self._flush_continuous_recording(
+                        channel_id,
+                        rec_start_dt,
+                        datetime.now(self.settings.tz),
+                        rec_chunks,
+                        source="live",
+                    )
+
+                stderr_msg = ""
+                if proc.stderr:
+                    try:
+                        stderr_msg = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                    except Exception:
+                        pass
+                if not ch_stop.is_set() and not self._stop_event.is_set():
+                    err_text = _redact_creds(stderr_msg) or "RTSP 音频流中断，准备重连"
+                    self.audio_status[channel_id] = {
+                        "state": "reconnecting",
+                        "last_audio_at": self.audio_status.get(channel_id, {}).get("last_audio_at", ""),
+                        "last_error": err_text[:200],
+                    }
+                    logger.warning("Audio stream D%s ended (%s); reconnecting in %.1fs", channel_id, err_text, backoff)
+            except Exception as exc:
+                if not ch_stop.is_set() and not self._stop_event.is_set():
+                    err_clean = _redact_creds(str(exc))
+                    self.audio_status[channel_id] = {
+                        "state": "reconnecting",
+                        "last_audio_at": self.audio_status.get(channel_id, {}).get("last_audio_at", ""),
+                        "last_error": err_clean[:200],
+                    }
+                    logger.warning("Audio worker D%s error: %s", channel_id, err_clean)
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+
+            if ch_stop.is_set() or self._stop_event.is_set():
+                break
+            ch_stop.wait(timeout=backoff)
+            backoff = min(backoff * 1.8, 30.0)
+
+        self.audio_status[channel_id] = {
+            "state": "stopped",
+            "last_audio_at": self.audio_status.get(channel_id, {}).get("last_audio_at", ""),
+            "last_error": "",
+        }
+
+    # ------------------------------------------------------------------
+    # Audio clip & continuous MP3 recording helpers
+    # ------------------------------------------------------------------
+    def _save_speech_clip(
+        self, date_str: str, channel_id: int, start_dt: datetime, wav_bytes: bytes
+    ) -> str:
+        if not self.settings.recording_save_clips or not wav_bytes:
+            return ""
+        rel_dir = Path("recordings") / date_str / "clips" / f"d{channel_id}"
+        abs_dir = self.settings.data_path / rel_dir
+        abs_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{start_dt.strftime('%H%M%S')}_{uuid.uuid4().hex[:6]}.wav"
+        abs_file = abs_dir / fname
+        abs_file.write_bytes(wav_bytes)
+        return str(rel_dir / fname)
+
+    def _flush_continuous_recording(
+        self,
+        channel_id: int,
+        start_dt: datetime,
+        end_dt: datetime,
+        pcm_chunks: list[np.ndarray],
+        *,
+        source: str = "live",
+    ) -> dict[str, Any] | None:
+        if not self.settings.recordings_enabled or not pcm_chunks:
+            return None
+        total_samples = sum(c.size for c in pcm_chunks)
+        dur_sec = float(total_samples) / 16000.0
+        if dur_sec < 5.0:
+            return None
+
+        pcm = np.concatenate(pcm_chunks)
+        pcm16 = (np.clip(pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
+
+        date_str = start_dt.strftime("%Y-%m-%d")
+        rel_dir = Path("recordings") / date_str / "continuous" / f"d{channel_id}"
+        abs_dir = self.settings.data_path / rel_dir
+        abs_dir.mkdir(parents=True, exist_ok=True)
+        fname = f"{start_dt.strftime('%H%M%S')}_{end_dt.strftime('%H%M%S')}_{uuid.uuid4().hex[:4]}.mp3"
+        abs_file = abs_dir / fname
+
+        try:
+            proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "s16le",
+                    "-ar",
+                    "16000",
+                    "-ac",
+                    "1",
+                    "-i",
+                    "pipe:0",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "32k",
+                    str(abs_file),
+                ],
+                input=pcm16.tobytes(),
+                capture_output=True,
+                timeout=60,
+                check=True,
+            )
+            _ = proc
+        except Exception as exc:
+            logger.warning("Failed to encode continuous MP3 for D%s: %s", channel_id, exc)
+            return None
+
+        size_bytes = abs_file.stat().st_size if abs_file.exists() else 0
+        ch_info = self.db.get_channel(channel_id)
+        ch_name = ch_info["name"] if ch_info else f"通道 D{channel_id}"
+        rec = self.db.insert_audio_recording(
+            channel_id=channel_id,
+            channel_name=ch_name,
+            date_str=date_str,
+            start_time=start_dt.isoformat(timespec="seconds"),
+            end_time=end_dt.isoformat(timespec="seconds"),
+            duration_sec=dur_sec,
+            file_path=str(rel_dir / fname),
+            size_bytes=size_bytes,
+            source=source,
+        )
+        self.events.publish("recording", rec)
+        return rec
+
+    def _flush_continuous_async(
+        self,
+        channel_id: int,
+        start_dt: datetime,
+        end_dt: datetime,
+        pcm_chunks: list[np.ndarray],
+        *,
+        source: str = "live",
+    ) -> None:
+        if not self.settings.recordings_enabled or not pcm_chunks:
+            return
+        th = threading.Thread(
+            target=self._flush_continuous_recording,
+            args=(channel_id, start_dt, end_dt, pcm_chunks),
+            kwargs={"source": source},
+            daemon=True,
+        )
+        th.start()
+
+    def transcribe_recording_file(self, recording_id: int) -> dict[str, Any]:
+        """Run Silero VAD + FunASR-Nano over an existing saved MP3 recording."""
+        rec = self.db.get_audio_recording(recording_id)
+        if not rec:
+            raise FileNotFoundError(f"Recording {recording_id} not found")
+        abs_file = (self.settings.data_path / rec["file_path"]).resolve()
+        if not abs_file.exists():
+            raise FileNotFoundError(f"Recording file missing: {rec['file_path']}")
+
+        start_dt = datetime.fromisoformat(rec["start_time"])
+        proc = subprocess.Popen(
+            [
+                "ffmpeg",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(abs_file),
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        vad = self.asr.create_vad()
+        ring_buf = np.empty(0, dtype=np.float32)
+        added = 0
+        try:
+            assert proc.stdout is not None
+            while True:
+                buf = proc.stdout.read(512 * 4 * 10)
+                if not buf:
+                    break
+                valid_len = (len(buf) // 4) * 4
+                if valid_len <= 0:
+                    continue
+                pcm = np.frombuffer(buf[:valid_len], dtype=np.float32).copy()
+                ring_buf = np.concatenate([ring_buf, pcm])
+                while ring_buf.size >= 512:
+                    win = ring_buf[:512]
+                    ring_buf = ring_buf[512:]
+                    if not np.all(np.isfinite(win)) or float(np.max(np.abs(win))) > 1.5:
+                        continue
+                    vad.accept_waveform(np.ascontiguousarray(win, dtype=np.float32))
+                    added += self._drain_vad_to_db(
+                        vad,
+                        rec["channel_id"],
+                        rec["channel_name"],
+                        start_dt,
+                        start_dt - timedelta(seconds=1),
+                        datetime.fromisoformat(rec["end_time"]) + timedelta(seconds=5),
+                        source="recording",
+                    )
+            vad.flush()
+            added += self._drain_vad_to_db(
+                vad,
+                rec["channel_id"],
+                rec["channel_name"],
+                start_dt,
+                start_dt - timedelta(seconds=1),
+                datetime.fromisoformat(rec["end_time"]) + timedelta(seconds=5),
+                source="recording",
+            )
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=5)
+        return {"recording_id": recording_id, "transcripts_added": added}
+
+    # ------------------------------------------------------------------
+    # Historical NVR recording backfill
+    # ------------------------------------------------------------------
+    def start_backfill(
+        self,
+        *,
+        date_str: str,
+        channel_ids: list[int],
+        start_hhmm: str = "00:00",
+        end_hhmm: str = "23:59",
+        max_minutes_per_channel: int = 120,
+    ) -> dict[str, Any]:
+        job_id = uuid.uuid4().hex[:12]
+        job = self.db.create_backfill_job(job_id, date_str, channel_ids)
+        stop_ev = threading.Event()
+        with self._backfill_lock:
+            self._backfill_stops[job_id] = stop_ev
+
+        th = threading.Thread(
+            target=self._run_backfill_job,
+            args=(job_id, date_str, channel_ids, start_hhmm, end_hhmm, max_minutes_per_channel, stop_ev),
+            name=f"backfill-{job_id}",
+            daemon=True,
+        )
+        th.start()
+        return job
+
+    def _run_backfill_job(
+        self,
+        job_id: str,
+        date_str: str,
+        channel_ids: list[int],
+        start_hhmm: str,
+        end_hhmm: str,
+        max_minutes_per_channel: int,
+        stop_ev: threading.Event,
+    ) -> None:
+        try:
+            start_dt = datetime.strptime(f"{date_str} {start_hhmm}", "%Y-%m-%d %H:%M").replace(
+                tzinfo=self.settings.tz
+            )
+            end_dt = datetime.strptime(f"{date_str} {end_hhmm}", "%Y-%m-%d %H:%M").replace(
+                tzinfo=self.settings.tz, second=59
+            )
+            now_dt = datetime.now(self.settings.tz)
+            if end_dt > now_dt:
+                end_dt = now_dt
+
+            self.db.update_backfill_job(
+                job_id, status="running", progress_text="正在检索 NVR 历史录像片段..."
+            )
+            self._publish_job(job_id)
+
+            channel_segments: list[tuple[int, list[dict[str, Any]]]] = []
+            total_segments = 0
+            for ch in channel_ids:
+                if stop_ev.is_set() or self._stop_event.is_set():
+                    break
+                segs = self.nvr.search_recordings(ch, start_dt, end_dt)
+                # Process newest recordings first so recent discussions show up right away
+                segs.reverse()
+                channel_segments.append((ch, segs))
+                total_segments += len(segs)
+
+            self.db.update_backfill_job(
+                job_id,
+                segments_total=total_segments,
+                progress_text=f"共找到 {total_segments} 个录像片段，开始提取语音转写...",
+            )
+            self._publish_job(job_id)
+
+            segments_done = 0
+            transcripts_added = 0
+            max_sec_budget = max(60, max_minutes_per_channel * 60)
+
+            for ch, segs in channel_segments:
+                if stop_ev.is_set() or self._stop_event.is_set():
+                    break
+                ch_info = self.db.get_channel(ch)
+                ch_name = ch_info["name"] if ch_info else f"通道 D{ch}"
+                remaining_sec_for_ch = max_sec_budget
+
+                for seg in segs:
+                    if stop_ev.is_set() or self._stop_event.is_set() or remaining_sec_for_ch <= 0:
+                        break
+                    seg_start_local = parse_nvr_timestamp(seg["start_time_nvr"], self.settings.tz)
+                    seg_end_local = parse_nvr_timestamp(seg["end_time_nvr"], self.settings.tz)
+                    clip_start = max(seg_start_local, start_dt)
+                    clip_end = min(seg_end_local, end_dt)
+                    if clip_end <= clip_start:
+                        segments_done += 1
+                        continue
+                    skip_seconds = max(0, int((clip_start - seg_start_local).total_seconds()))
+                    clip_dur = max(1.0, (clip_end - clip_start).total_seconds())
+                    cap_sec = int(min(clip_dur, remaining_sec_for_ch))
+
+                    self.db.update_backfill_job(
+                        job_id,
+                        progress_text=f"正在转写 {ch_name} ({clip_start.strftime('%H:%M')}–{clip_end.strftime('%H:%M')})",
+                    )
+                    self._publish_job(job_id)
+
+                    vad = self.asr.create_vad()
+                    sample_cursor = 0
+                    ring_buf = np.empty(0, dtype=np.float32)
+                    seg_pcm_chunks: list[np.ndarray] = []
+
+                    for pcm in self.nvr.stream_recording_audio_pcm(
+                        seg["playback_uri"],
+                        skip_seconds=skip_seconds,
+                        max_seconds=cap_sec,
+                        stop_event=stop_ev,
+                    ):
+                        if stop_ev.is_set() or self._stop_event.is_set():
+                            break
+                        if self.settings.recordings_enabled and pcm.size > 0:
+                            seg_pcm_chunks.append(np.clip(pcm, -1.0, 1.0))
+                        ring_buf = np.concatenate([ring_buf, pcm])
+                        while ring_buf.size >= 512:
+                            win = ring_buf[:512]
+                            ring_buf = ring_buf[512:]
+                            if not np.all(np.isfinite(win)) or float(np.max(np.abs(win))) > 1.5:
+                                sample_cursor += 512
+                                continue
+                            vad.accept_waveform(np.ascontiguousarray(win, dtype=np.float32))
+                            sample_cursor += 512
+                            transcripts_added += self._drain_vad_to_db(
+                                vad, ch, ch_name, clip_start, start_dt, end_dt
+                            )
+
+                    vad.flush()
+                    transcripts_added += self._drain_vad_to_db(
+                        vad, ch, ch_name, clip_start, start_dt, end_dt
+                    )
+
+                    if self.settings.recordings_enabled and seg_pcm_chunks:
+                        actual_end = clip_start + timedelta(seconds=float(sample_cursor) / 16000.0)
+                        self._flush_continuous_recording(
+                            ch, clip_start, actual_end, seg_pcm_chunks, source="backfill"
+                        )
+
+                    processed_sec = max(1, int(sample_cursor / 16000.0))
+                    remaining_sec_for_ch = max(0, remaining_sec_for_ch - processed_sec)
+                    segments_done += 1
+                    self.db.update_backfill_job(
+                        job_id,
+                        segments_done=segments_done,
+                        transcripts_added=transcripts_added,
+                    )
+                    self._publish_job(job_id)
+
+            finished_at = datetime.now(self.settings.tz).isoformat(timespec="seconds")
+            self.db.update_backfill_job(
+                job_id,
+                status="completed",
+                progress_text=f"回溯完成：处理 {segments_done}/{total_segments} 个片段，新增 {transcripts_added} 条转写",
+                finished_at=finished_at,
+            )
+            self._publish_job(job_id)
+
+            if transcripts_added > 0:
+                self._generate_summary_sync(date_str)
+        except Exception as exc:
+            logger.exception("Backfill job %s failed: %s", job_id, exc)
+            self.db.update_backfill_job(
+                job_id,
+                status="failed",
+                error=str(exc),
+                progress_text=f"回溯失败：{exc}",
+                finished_at=datetime.now(self.settings.tz).isoformat(timespec="seconds"),
+            )
+            self._publish_job(job_id)
+        finally:
+            with self._backfill_lock:
+                self._backfill_stops.pop(job_id, None)
+
+    def _drain_vad_to_db(
+        self,
+        vad,
+        channel_id: int,
+        channel_name: str,
+        clip_start: datetime,
+        window_start: datetime,
+        window_end: datetime,
+        source: str = "backfill",
+    ) -> int:
+        added = 0
+        while not vad.empty():
+            vseg = vad.front
+            vad.pop()
+            seg_samples = np.asarray(vseg.samples, dtype=np.float32)
+            speech_start_dt = clip_start + timedelta(seconds=float(vseg.start) / 16000.0)
+            if speech_start_dt < window_start or speech_start_dt > window_end:
+                continue
+            dur_s = float(seg_samples.size) / 16000.0
+            speech_end_dt = speech_start_dt + timedelta(seconds=dur_s)
+            text, rms, wav_bytes = self.asr.transcribe_samples(seg_samples, 16000)
+            if not text:
+                continue
+            audio_path = self._save_speech_clip(
+                speech_start_dt.strftime("%Y-%m-%d"), channel_id, speech_start_dt, wav_bytes
+            )
+            row = self.db.insert_transcript_dedup(
+                channel_id=channel_id,
+                channel_name=channel_name,
+                date_str=speech_start_dt.strftime("%Y-%m-%d"),
+                start_time=speech_start_dt.isoformat(timespec="seconds"),
+                end_time=speech_end_dt.isoformat(timespec="seconds"),
+                duration_sec=dur_s,
+                text=text,
+                source=source,
+                audio_rms=rms,
+                audio_path=audio_path,
+            )
+            if row:
+                added += 1
+                self.events.publish("transcript", row)
+        return added
+
+    def _publish_job(self, job_id: str) -> None:
+        job = self.db.get_backfill_job(job_id)
+        if job:
+            self.events.publish("backfill", job)
+
+    # ------------------------------------------------------------------
+    # Auto summary & retention scheduler
+    # ------------------------------------------------------------------
+    def _generate_summary_sync(self, date_str: str, scope: str = "all") -> dict[str, Any] | None:
+        try:
+            transcripts = self.db.list_transcripts_chronological(date_str)
+            if not transcripts:
+                return None
+            md, topics = asyncio.run(self.summarizer.generate_summary(date_str, transcripts, scope=scope))
+            saved = self.db.insert_summary(
+                date_str=date_str,
+                scope=scope,
+                summary_markdown=md,
+                topics=topics,
+                transcript_count=len(transcripts),
+                model_name=self.settings.llm_model,
+            )
+            self.events.publish("summary", saved)
+            return saved
+        except Exception as exc:
+            logger.warning("Auto summary generation failed: %s", exc)
+            return None
+
+    def _scheduler_loop(self) -> None:
+        last_prune_date = ""
+        interval_min = self.settings.summary_auto_interval_minutes
+        sleep_sec = max(60, interval_min * 60) if interval_min > 0 else 3600
+
+        while not self._stop_event.wait(timeout=sleep_sec):
+            today = datetime.now(self.settings.tz).strftime("%Y-%m-%d")
+            if last_prune_date != today:
+                try:
+                    self.db.prune_old_records(
+                        self.settings.retention_days,
+                        recordings_root=self.settings.recordings_path,
+                    )
+                    last_prune_date = today
+                except Exception as exc:
+                    logger.warning("Prune failed: %s", exc)
+
+            if interval_min > 0:
+                cnt = self.db.count_transcripts(today)
+                latest = self.db.get_latest_summary(today, scope="all")
+                if cnt > 0 and (latest is None or latest["transcript_count"] < cnt):
+                    self._generate_summary_sync(today, scope="all")
