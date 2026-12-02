@@ -510,8 +510,14 @@ class PlaybackStreamManager:
         duration_sec: int = 600,
         quality: str = "sd",
         with_audio: bool = True,
+        is_disconnected=None,
     ) -> AsyncIterator[bytes]:
-        end_local = start_local + timedelta(seconds=duration_sec + 5)
+        now = datetime.now(self.settings.tz)
+        raw_end = start_local + timedelta(seconds=duration_sec + 5)
+        # Never ask NVR playback past (now - 2s), otherwise Hikvision RTSP stalls waiting for future frames.
+        max_safe_end = now - timedelta(seconds=2)
+        end_local = min(raw_end, max_safe_end) if start_local < max_safe_end else raw_end
+        effective_dur = max(10, min(duration_sec, int((end_local - start_local).total_seconds())))
         rtsp_url = self.nvr.build_playback_rtsp_url(channel_id, start_local, end_local)
 
         if quality == "hd":
@@ -523,7 +529,7 @@ class PlaybackStreamManager:
                 maxrate="2000k",
                 bufsize="4000k",
                 with_audio=with_audio,
-                duration_sec=duration_sec,
+                duration_sec=effective_dur,
             )
         else:
             cmd = _build_fmp4_ffmpeg_args(
@@ -534,7 +540,7 @@ class PlaybackStreamManager:
                 maxrate="1200k",
                 bufsize="2400k",
                 with_audio=with_audio,
-                duration_sec=duration_sec,
+                duration_sec=effective_dur,
             )
 
         evict_proc: asyncio.subprocess.Process | None = None
@@ -567,10 +573,20 @@ class PlaybackStreamManager:
 
         try:
             assert proc.stdout is not None
+            idle_ticks = 0
             while True:
-                chunk = await proc.stdout.read(32768)
+                if is_disconnected is not None and await is_disconnected():
+                    break
+                try:
+                    chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=2.0)
+                except asyncio.TimeoutError:
+                    idle_ticks += 1
+                    if idle_ticks >= 10:
+                        break
+                    continue
                 if not chunk:
                     break
+                idle_ticks = 0
                 yield chunk
         finally:
             if stderr_task and not stderr_task.done():

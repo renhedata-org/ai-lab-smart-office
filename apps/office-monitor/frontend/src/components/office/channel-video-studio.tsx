@@ -407,29 +407,31 @@ export function ChannelVideoStudio({
         ref={playerBoxRef}
         className="relative aspect-video w-full overflow-hidden rounded-xl border border-border bg-black"
       >
-        <Fmp4VideoPlayer
-          src={mode === "live" ? liveSrc : playbackSrc}
-          mode={mode}
-          hasAudio={audioOn}
-          muted={!audioOn}
-          paused={mode === "playback" && playbackPaused}
-          poster={mode === "live" ? posterUrl : undefined}
-          reloadKey={reloadKey}
-          className="h-full w-full"
-          videoClassName="object-contain"
-          onStatusChange={setPlayerStatus}
-          onTimeUpdate={(sec) => {
-            if (mode === "playback") setVideoOffsetSec(sec);
-          }}
-          onEnded={() => {
-            if (mode === "playback") {
-              const nextChunk = committedStartSec + CHUNK_DURATION_SEC;
-              if (nextChunk < maxDaySec - 5) {
-                commitSeek(nextChunk);
+        {(mode === "live" || hasExplicitSeek || recData !== null) && (
+          <Fmp4VideoPlayer
+            src={mode === "live" ? liveSrc : playbackSrc}
+            mode={mode}
+            hasAudio={audioOn}
+            muted={!audioOn}
+            paused={mode === "playback" && playbackPaused}
+            poster={mode === "live" ? posterUrl : undefined}
+            reloadKey={reloadKey}
+            className="h-full w-full"
+            videoClassName="object-contain"
+            onStatusChange={setPlayerStatus}
+            onTimeUpdate={(sec) => {
+              if (mode === "playback") setVideoOffsetSec(sec);
+            }}
+            onEnded={() => {
+              if (mode === "playback") {
+                const nextChunk = committedStartSec + CHUNK_DURATION_SEC;
+                if (nextChunk < maxDaySec - 5) {
+                  commitSeek(nextChunk);
+                }
               }
-            }
-          }}
-        />
+            }}
+          />
+        )}
 
         {mode === "live" && <BoxesOverlay boxes={channel.boxes} visible={showBoxes} />}
 

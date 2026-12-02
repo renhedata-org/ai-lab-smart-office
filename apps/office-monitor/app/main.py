@@ -462,6 +462,7 @@ async def channel_playback_video(
         duration_sec=duration,
         quality="hd" if quality == "hd" else "sd",
         with_audio=bool(audio),
+        is_disconnected=request.is_disconnected,
     )
     return StreamingResponse(
         stream_iter,
