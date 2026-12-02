@@ -60,24 +60,29 @@ class PeopleDetector:
             self.load_error = str(exc)
             logger.exception("Failed to load YOLO model: %s", exc)
 
-    def detect_jpeg(self, jpeg_bytes: bytes) -> dict[str, Any]:
-        """Decode JPEG image and detect persons on CPU."""
+    def detect_bgr(
+        self,
+        img: np.ndarray,
+        *,
+        conf: float | None = None,
+        imgsz: int | None = None,
+    ) -> dict[str, Any]:
+        """Run CPU YOLO person detection directly on a BGR numpy frame."""
         if not self.loaded or self._model is None:
             raise RuntimeError(self.load_error or "YOLO model is not loaded")
-
-        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
-        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img is None:
-            raise ValueError("Failed to decode JPEG image")
+        if img is None or img.size == 0:
+            raise ValueError("Empty BGR frame")
 
         height, width = img.shape[:2]
+        use_conf = self.conf if conf is None else float(conf)
+        use_imgsz = self.imgsz if imgsz is None else int(imgsz)
         t0 = time.perf_counter()
         with self._lock:
             results = self._model.predict(
                 img,
                 classes=[0],
-                conf=self.conf,
-                imgsz=self.imgsz,
+                conf=use_conf,
+                imgsz=use_imgsz,
                 device="cpu",
                 verbose=False,
             )
@@ -106,3 +111,11 @@ class PeopleDetector:
             "width": width,
             "height": height,
         }
+
+    def detect_jpeg(self, jpeg_bytes: bytes) -> dict[str, Any]:
+        """Decode JPEG image and detect persons on CPU."""
+        arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+        img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("Failed to decode JPEG image")
+        return self.detect_bgr(img)

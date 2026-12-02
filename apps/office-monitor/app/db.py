@@ -112,6 +112,79 @@ class Database:
                     started_at TEXT NOT NULL,
                     finished_at TEXT NOT NULL DEFAULT ''
                 );
+
+                CREATE TABLE IF NOT EXISTS persons (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT '同事',
+                    is_known INTEGER NOT NULL DEFAULT 0,
+                    avatar_path TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'out',
+                    last_direction TEXT NOT NULL DEFAULT '',
+                    last_event_at TEXT NOT NULL DEFAULT '',
+                    last_zone_channel_id INTEGER,
+                    last_zone_name TEXT NOT NULL DEFAULT '',
+                    last_seen_at TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_persons_status ON persons(status);
+
+                CREATE TABLE IF NOT EXISTS person_embeddings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id INTEGER NOT NULL,
+                    kind TEXT NOT NULL,
+                    date_str TEXT NOT NULL DEFAULT '',
+                    vector_blob BLOB NOT NULL,
+                    quality REAL NOT NULL DEFAULT 0.0,
+                    image_path TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'door',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_person_emb_kind_date
+                    ON person_embeddings(kind, date_str, person_id);
+
+                CREATE TABLE IF NOT EXISTS door_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id INTEGER NOT NULL,
+                    person_name TEXT NOT NULL,
+                    date_str TEXT NOT NULL,
+                    event_time TEXT NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    direction TEXT NOT NULL,
+                    match_method TEXT NOT NULL DEFAULT '',
+                    match_score REAL NOT NULL DEFAULT 0.0,
+                    snapshot_path TEXT NOT NULL DEFAULT '',
+                    face_path TEXT NOT NULL DEFAULT '',
+                    track_id INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_door_events_date_time
+                    ON door_events(date_str, event_time DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_door_events_person_date
+                    ON door_events(person_id, date_str, event_time ASC);
+
+                CREATE TABLE IF NOT EXISTS person_zone_sightings (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    person_id INTEGER NOT NULL,
+                    person_name TEXT NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    zone TEXT NOT NULL DEFAULT '',
+                    date_str TEXT NOT NULL,
+                    seen_at TEXT NOT NULL,
+                    match_method TEXT NOT NULL DEFAULT '',
+                    match_score REAL NOT NULL DEFAULT 0.0,
+                    bbox_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE INDEX IF NOT EXISTS idx_zone_sightings_date_ch_time
+                    ON person_zone_sightings(date_str, channel_id, seen_at DESC);
+
+                CREATE TABLE IF NOT EXISTS kv_settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
             cols = {
@@ -708,11 +781,669 @@ class Database:
             self._conn.execute("DELETE FROM summaries WHERE date_str < ?", (cutoff_date,))
             self._conn.execute("DELETE FROM backfill_jobs WHERE date_str < ?", (cutoff_date,))
             self._conn.execute("DELETE FROM audio_recordings WHERE date_str < ?", (cutoff_date,))
+            self._conn.execute("DELETE FROM door_events WHERE date_str < ?", (cutoff_date,))
+            self._conn.execute("DELETE FROM person_zone_sightings WHERE date_str < ?", (cutoff_date,))
+            self._conn.execute(
+                "DELETE FROM person_embeddings WHERE kind = 'body_day' AND date_str != '' AND date_str < ?",
+                (cutoff_date,),
+            )
             self._conn.commit()
         if recordings_root and recordings_root.exists():
             for child in recordings_root.iterdir():
                 if child.is_dir() and len(child.name) == 10 and child.name < cutoff_date:
                     shutil.rmtree(child, ignore_errors=True)
+            events_root = recordings_root.parent / "persons" / "events"
+            if events_root.exists():
+                for child in events_root.iterdir():
+                    if child.is_dir() and len(child.name) == 10 and child.name < cutoff_date:
+                        shutil.rmtree(child, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    # Key-value settings & Door config
+    # ------------------------------------------------------------------
+    DEFAULT_DOOR_CONFIG: dict[str, Any] = {
+        "channel_id": 6,
+        "enabled": True,
+        "line_x1": 0.44,
+        "line_y1": 0.57,
+        "line_x2": 0.59,
+        "line_y2": 0.35,
+        "in_side": "positive",
+        "zone_channels": [3, 7, 1, 2, 4, 8],
+        "face_threshold": 0.42,
+        "reid_threshold": 0.62,
+    }
+
+    def get_kv(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value_json FROM kv_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value_json"])
+        except Exception:
+            return default
+
+    def set_kv(self, key: str, value: Any) -> Any:
+        now = self._now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO kv_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+                """,
+                (key, json.dumps(value, ensure_ascii=False), now),
+            )
+            self._conn.commit()
+        return value
+
+    def get_door_config(self) -> dict[str, Any]:
+        stored = self.get_kv("door_config")
+        cfg = dict(self.DEFAULT_DOOR_CONFIG)
+        if isinstance(stored, dict):
+            cfg.update(stored)
+        return cfg
+
+    def save_door_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.get_door_config()
+        cfg.update(patch)
+        cfg["channel_id"] = int(cfg.get("channel_id") or 6)
+        cfg["enabled"] = bool(cfg.get("enabled", True))
+        for k in ("line_x1", "line_y1", "line_x2", "line_y2"):
+            cfg[k] = round(max(0.02, min(0.98, float(cfg.get(k, self.DEFAULT_DOOR_CONFIG[k])))), 4)
+        cfg["in_side"] = "negative" if cfg.get("in_side") == "negative" else "positive"
+        cfg["face_threshold"] = round(max(0.25, min(0.85, float(cfg.get("face_threshold", 0.42)))), 3)
+        cfg["reid_threshold"] = round(max(0.35, min(0.90, float(cfg.get("reid_threshold", 0.62)))), 3)
+        raw_zones = cfg.get("zone_channels") or []
+        cfg["zone_channels"] = [int(c) for c in raw_zones if str(c).isdigit()]
+        self.set_kv("door_config", cfg)
+        return cfg
+
+    # ------------------------------------------------------------------
+    # Persons, Embeddings, Door Events, and Zone Sightings
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _person_image_url(rel_path: str) -> str:
+        return f"/api/people/images/{rel_path}" if rel_path else ""
+
+    def _enrich_person(self, r: dict[str, Any]) -> dict[str, Any]:
+        out = dict(r)
+        out["is_known"] = bool(out.get("is_known"))
+        out["avatar_url"] = self._person_image_url(out.get("avatar_path") or "")
+        return out
+
+    def _enrich_door_event(self, r: dict[str, Any]) -> dict[str, Any]:
+        out = dict(r)
+        out["snapshot_url"] = self._person_image_url(out.get("snapshot_path") or "")
+        out["face_url"] = self._person_image_url(out.get("face_path") or "")
+        return out
+
+    def create_person(
+        self,
+        name: str,
+        *,
+        role: str = "同事",
+        is_known: bool = True,
+        avatar_path: str = "",
+        status: str = "out",
+    ) -> dict[str, Any]:
+        now = self._now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO persons
+                    (name, role, is_known, avatar_path, status, last_direction,
+                     last_event_at, last_zone_channel_id, last_zone_name, last_seen_at,
+                     created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, '', '', NULL, '', '', ?, ?)
+                """,
+                (name.strip(), role.strip() or "同事", int(is_known), avatar_path, status, now, now),
+            )
+            self._conn.commit()
+            pid = int(cur.lastrowid)
+        return self.get_person(pid)  # type: ignore[return-value]
+
+    def get_next_unknown_name(self) -> str:
+        with self._lock:
+            rows = self._conn.execute("SELECT name FROM persons WHERE name LIKE '未命名人物 #%'").fetchall()
+        max_n = 0
+        for r in rows:
+            tail = r["name"].split("#")[-1].strip()
+            if tail.isdigit():
+                max_n = max(max_n, int(tail))
+        return f"未命名人物 #{max_n + 1}"
+
+    def get_person(self, person_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._conn.execute("SELECT * FROM persons WHERE id = ?", (person_id,)).fetchone()
+        return self._enrich_person(dict(r)) if r else None
+
+    def list_persons(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM persons ORDER BY (status = 'in') DESC, is_known DESC, last_seen_at DESC, id ASC"
+            ).fetchall()
+            counts = {
+                row["person_id"]: {"face": row["face_cnt"], "body": row["body_cnt"]}
+                for row in self._conn.execute(
+                    """
+                    SELECT person_id,
+                           SUM(CASE WHEN kind = 'face' THEN 1 ELSE 0 END) AS face_cnt,
+                           SUM(CASE WHEN kind = 'body_day' THEN 1 ELSE 0 END) AS body_cnt
+                    FROM person_embeddings GROUP BY person_id
+                    """
+                ).fetchall()
+            }
+        res = []
+        for r in rows:
+            p = self._enrich_person(dict(r))
+            c = counts.get(p["id"], {"face": 0, "body": 0})
+            p["face_count"] = int(c["face"] or 0)
+            p["body_count"] = int(c["body"] or 0)
+            res.append(p)
+        return res
+
+    def update_person(
+        self,
+        person_id: int,
+        *,
+        name: str | None = None,
+        role: str | None = None,
+        is_known: bool | None = None,
+        avatar_path: str | None = None,
+        status: str | None = None,
+    ) -> dict[str, Any] | None:
+        curr = self.get_person(person_id)
+        if not curr:
+            return None
+        new_name = name.strip() if name is not None and name.strip() else curr["name"]
+        new_role = role.strip() if role is not None and role.strip() else curr["role"]
+        new_known = int(is_known) if is_known is not None else int(curr["is_known"])
+        new_avatar = avatar_path if avatar_path is not None else curr["avatar_path"]
+        new_status = status if status in ("in", "out") else curr["status"]
+        now = self._now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE persons
+                SET name = ?, role = ?, is_known = ?, avatar_path = ?, status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_name, new_role, new_known, new_avatar, new_status, now, person_id),
+            )
+            if new_name != curr["name"]:
+                self._conn.execute(
+                    "UPDATE door_events SET person_name = ? WHERE person_id = ?",
+                    (new_name, person_id),
+                )
+                self._conn.execute(
+                    "UPDATE person_zone_sightings SET person_name = ? WHERE person_id = ?",
+                    (new_name, person_id),
+                )
+            self._conn.commit()
+        return self.get_person(person_id)
+
+    def set_person_presence_manual(self, person_id: int, status: str) -> dict[str, Any] | None:
+        curr = self.get_person(person_id)
+        if not curr:
+            return None
+        now = self._now_iso()
+        norm_status = "in" if status == "in" else "out"
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE persons
+                SET status = ?, last_direction = ?, last_event_at = ?, last_seen_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (norm_status, norm_status, now, now, now, person_id),
+            )
+            self._conn.commit()
+        return self.get_person(person_id)
+
+    def reset_stale_presence(self, today_str: str) -> int:
+        now = self._now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE persons
+                SET status = 'out', updated_at = ?
+                WHERE status = 'in' AND (last_event_at = '' OR substr(last_event_at, 1, 10) < ?)
+                """,
+                (now, today_str),
+            )
+            self._conn.commit()
+            return int(cur.rowcount or 0)
+
+    def add_person_embedding(
+        self,
+        *,
+        person_id: int,
+        kind: str,
+        vector_bytes: bytes,
+        date_str: str = "",
+        quality: float = 0.0,
+        image_path: str = "",
+        source: str = "door",
+        max_keep: int = 8,
+    ) -> int:
+        now = self._now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO person_embeddings
+                    (person_id, kind, date_str, vector_blob, quality, image_path, source, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (person_id, kind, date_str, vector_bytes, round(float(quality), 4), image_path, source, now),
+            )
+            row_id = int(cur.lastrowid)
+            if kind == "face":
+                rows = self._conn.execute(
+                    "SELECT id FROM person_embeddings WHERE person_id = ? AND kind = 'face' "
+                    "ORDER BY quality DESC, id DESC",
+                    (person_id,),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT id FROM person_embeddings WHERE person_id = ? AND kind = 'body_day' AND date_str = ? "
+                    "ORDER BY quality DESC, id DESC",
+                    (person_id, date_str),
+                ).fetchall()
+            if len(rows) > max_keep:
+                drop_ids = [r["id"] for r in rows[max_keep:]]
+                self._conn.executemany("DELETE FROM person_embeddings WHERE id = ?", [(i,) for i in drop_ids])
+            self._conn.commit()
+        return row_id
+
+    def list_embeddings_by_kind(self, kind: str, date_str: str = "") -> list[dict[str, Any]]:
+        sql = (
+            "SELECT e.id, e.person_id, p.name AS person_name, p.status AS person_status, "
+            "p.is_known AS is_known, e.vector_blob, e.quality, e.date_str "
+            "FROM person_embeddings e JOIN persons p ON p.id = e.person_id "
+            "WHERE e.kind = ?"
+        )
+        params: list[Any] = [kind]
+        if date_str:
+            sql += " AND e.date_str = ?"
+            params.append(date_str)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [dict(r) for r in rows]
+
+    def merge_persons(self, source_id: int, target_id: int) -> dict[str, Any] | None:
+        if source_id == target_id:
+            return self.get_person(target_id)
+        src = self.get_person(source_id)
+        dst = self.get_person(target_id)
+        if not src or not dst:
+            return None
+        now = self._now_iso()
+        with self._lock:
+            self._conn.execute(
+                "UPDATE person_embeddings SET person_id = ? WHERE person_id = ?",
+                (target_id, source_id),
+            )
+            self._conn.execute(
+                "UPDATE door_events SET person_id = ?, person_name = ? WHERE person_id = ?",
+                (target_id, dst["name"], source_id),
+            )
+            self._conn.execute(
+                "UPDATE person_zone_sightings SET person_id = ?, person_name = ? WHERE person_id = ?",
+                (target_id, dst["name"], source_id),
+            )
+            latest_ev = self._conn.execute(
+                "SELECT direction, event_time FROM door_events WHERE person_id = ? "
+                "ORDER BY event_time DESC, id DESC LIMIT 1",
+                (target_id,),
+            ).fetchone()
+            latest_zone = self._conn.execute(
+                "SELECT channel_id, zone, seen_at FROM person_zone_sightings WHERE person_id = ? "
+                "ORDER BY seen_at DESC, id DESC LIMIT 1",
+                (target_id,),
+            ).fetchone()
+            new_avatar = dst["avatar_path"] or src["avatar_path"]
+            new_status = latest_ev["direction"] if latest_ev else dst["status"]
+            new_dir = latest_ev["direction"] if latest_ev else dst["last_direction"]
+            new_ev_at = latest_ev["event_time"] if latest_ev else dst["last_event_at"]
+            new_z_ch = latest_zone["channel_id"] if latest_zone else dst["last_zone_channel_id"]
+            new_z_name = latest_zone["zone"] if latest_zone else dst["last_zone_name"]
+            new_seen = max(new_ev_at or "", latest_zone["seen_at"] if latest_zone else "", dst["last_seen_at"] or "")
+            self._conn.execute(
+                """
+                UPDATE persons
+                SET avatar_path = ?, status = ?, last_direction = ?, last_event_at = ?,
+                    last_zone_channel_id = ?, last_zone_name = ?, last_seen_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_avatar, new_status, new_dir, new_ev_at, new_z_ch, new_z_name, new_seen, now, target_id),
+            )
+            self._conn.execute("DELETE FROM persons WHERE id = ?", (source_id,))
+            self._conn.commit()
+        return self.get_person(target_id)
+
+    def delete_person(self, person_id: int) -> list[str]:
+        rel_paths: list[str] = []
+        with self._lock:
+            p = self._conn.execute("SELECT avatar_path FROM persons WHERE id = ?", (person_id,)).fetchone()
+            if p and p["avatar_path"]:
+                rel_paths.append(p["avatar_path"])
+            for r in self._conn.execute(
+                "SELECT image_path FROM person_embeddings WHERE person_id = ?", (person_id,)
+            ).fetchall():
+                if r["image_path"]:
+                    rel_paths.append(r["image_path"])
+            for r in self._conn.execute(
+                "SELECT snapshot_path, face_path FROM door_events WHERE person_id = ?", (person_id,)
+            ).fetchall():
+                if r["snapshot_path"]:
+                    rel_paths.append(r["snapshot_path"])
+                if r["face_path"]:
+                    rel_paths.append(r["face_path"])
+            self._conn.execute("DELETE FROM person_embeddings WHERE person_id = ?", (person_id,))
+            self._conn.execute("DELETE FROM door_events WHERE person_id = ?", (person_id,))
+            self._conn.execute("DELETE FROM person_zone_sightings WHERE person_id = ?", (person_id,))
+            self._conn.execute("DELETE FROM persons WHERE id = ?", (person_id,))
+            self._conn.commit()
+        return rel_paths
+
+    def insert_door_event(
+        self,
+        *,
+        person_id: int,
+        person_name: str,
+        date_str: str,
+        event_time: str,
+        channel_id: int,
+        direction: str,
+        match_method: str,
+        match_score: float,
+        snapshot_path: str = "",
+        face_path: str = "",
+        track_id: int = 0,
+        update_person_state: bool = True,
+    ) -> dict[str, Any]:
+        now = self._now_iso()
+        with self._lock:
+            # Deduplicate identical backfill event within +/- 6s for same person & direction
+            existing = self._conn.execute(
+                "SELECT id FROM door_events WHERE person_id = ? AND date_str = ? AND direction = ? "
+                "AND abs(strftime('%s', event_time) - strftime('%s', ?)) <= 6 LIMIT 1",
+                (person_id, date_str, direction, event_time),
+            ).fetchone()
+            if existing:
+                row = self._conn.execute("SELECT * FROM door_events WHERE id = ?", (existing["id"],)).fetchone()
+                return self._enrich_door_event(dict(row))
+
+            cur = self._conn.execute(
+                """
+                INSERT INTO door_events
+                    (person_id, person_name, date_str, event_time, channel_id, direction,
+                     match_method, match_score, snapshot_path, face_path, track_id, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    person_id,
+                    person_name,
+                    date_str,
+                    event_time,
+                    channel_id,
+                    direction,
+                    match_method,
+                    round(float(match_score), 3),
+                    snapshot_path,
+                    face_path,
+                    track_id,
+                    now,
+                ),
+            )
+            ev_id = int(cur.lastrowid)
+            if update_person_state:
+                p_row = self._conn.execute(
+                    "SELECT last_event_at, avatar_path FROM persons WHERE id = ?", (person_id,)
+                ).fetchone()
+                should_update = not p_row or not p_row["last_event_at"] or event_time >= p_row["last_event_at"]
+                if should_update:
+                    new_avatar = (p_row["avatar_path"] if p_row and p_row["avatar_path"] else "") or face_path or snapshot_path
+                    self._conn.execute(
+                        """
+                        UPDATE persons
+                        SET status = ?, last_direction = ?, last_event_at = ?, last_seen_at = ?,
+                            avatar_path = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (direction, direction, event_time, event_time, new_avatar, now, person_id),
+                    )
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM door_events WHERE id = ?", (ev_id,)).fetchone()
+        return self._enrich_door_event(dict(row))
+
+    def list_door_events(self, date_str: str, limit: int = 200) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM door_events WHERE date_str = ? ORDER BY event_time DESC, id DESC LIMIT ?",
+                (date_str, limit),
+            ).fetchall()
+        return [self._enrich_door_event(dict(r)) for r in rows]
+
+    def record_zone_sighting(
+        self,
+        *,
+        person_id: int,
+        person_name: str,
+        channel_id: int,
+        channel_name: str,
+        zone: str,
+        date_str: str,
+        seen_at: str,
+        match_method: str,
+        match_score: float,
+        bbox: dict[str, Any],
+    ) -> int:
+        now = self._now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO person_zone_sightings
+                    (person_id, person_name, channel_id, channel_name, zone, date_str,
+                     seen_at, match_method, match_score, bbox_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    person_id,
+                    person_name,
+                    channel_id,
+                    channel_name,
+                    zone,
+                    date_str,
+                    seen_at,
+                    match_method,
+                    round(float(match_score), 3),
+                    json.dumps(bbox, ensure_ascii=False),
+                ),
+            )
+            self._conn.execute(
+                """
+                UPDATE persons
+                SET last_zone_channel_id = ?, last_zone_name = ?, last_seen_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (channel_id, f"D{channel_id} · {zone}", seen_at, now, person_id),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def get_person_daily_overview(self, date_str: str) -> dict[str, Any]:
+        today_str = datetime.now(self.tz).strftime("%Y-%m-%d")
+        is_today = date_str == today_str
+        now_dt = datetime.now(self.tz)
+        persons = self.list_persons()
+        events = self.list_door_events(date_str, limit=500)
+
+        with self._lock:
+            ev_asc = self._conn.execute(
+                "SELECT person_id, event_time, direction FROM door_events "
+                "WHERE date_str = ? ORDER BY event_time ASC, id ASC",
+                (date_str,),
+            ).fetchall()
+            sightings = self._conn.execute(
+                "SELECT person_id, person_name, channel_id, channel_name, zone, seen_at "
+                "FROM person_zone_sightings WHERE date_str = ? ORDER BY seen_at DESC, id DESC",
+                (date_str,),
+            ).fetchall()
+
+        per_person_events: dict[int, list[tuple[str, str]]] = {}
+        for r in ev_asc:
+            per_person_events.setdefault(int(r["person_id"]), []).append((r["event_time"], r["direction"]))
+
+        latest_sighting_per_person: dict[int, dict[str, Any]] = {}
+        zone_presence_map: dict[int, dict[int, dict[str, Any]]] = {}
+        cutoff_dt = now_dt - timedelta(minutes=15)
+        for s in sightings:
+            pid = int(s["person_id"])
+            ch_id = int(s["channel_id"])
+            if pid not in latest_sighting_per_person:
+                latest_sighting_per_person[pid] = dict(s)
+            try:
+                seen_dt = datetime.fromisoformat(s["seen_at"])
+            except Exception:
+                seen_dt = None
+            if (not is_today) or (seen_dt and seen_dt >= cutoff_dt):
+                ch_bucket = zone_presence_map.setdefault(ch_id, {})
+                if pid not in ch_bucket:
+                    ch_bucket[pid] = {
+                        "person_id": pid,
+                        "name": s["person_name"],
+                        "seen_at": s["seen_at"],
+                    }
+
+        avatar_map = {p["id"]: p["avatar_url"] for p in persons}
+        enriched_persons: list[dict[str, Any]] = []
+        today_in_events = 0
+        today_out_events = 0
+        arrived_ids: set[int] = set()
+
+        for p in persons:
+            pid = p["id"]
+            evs = per_person_events.get(pid, [])
+            in_cnt = sum(1 for _, d in evs if d == "in")
+            out_cnt = sum(1 for _, d in evs if d == "out")
+            today_in_events += in_cnt
+            today_out_events += out_cnt
+            if evs or (is_today and p["status"] == "in"):
+                arrived_ids.add(pid)
+
+            first_in = next((t for t, d in evs if d == "in"), "")
+            last_ev = evs[-1][0] if evs else p["last_event_at"]
+            dwell_sec = 0.0
+            open_in_dt: datetime | None = None
+            for t_str, d in evs:
+                try:
+                    dt = datetime.fromisoformat(t_str)
+                except Exception:
+                    continue
+                if d == "in":
+                    if open_in_dt is None:
+                        open_in_dt = dt
+                elif d == "out" and open_in_dt is not None:
+                    dwell_sec += max(0.0, (dt - open_in_dt).total_seconds())
+                    open_in_dt = None
+            if open_in_dt is not None and is_today and p["status"] == "in":
+                dwell_sec += max(0.0, (now_dt - open_in_dt).total_seconds())
+
+            ls = latest_sighting_per_person.get(pid)
+            day_status = p["status"] if is_today else (evs[-1][1] if evs else "out")
+            enriched_persons.append(
+                {
+                    **p,
+                    "day_status": day_status,
+                    "first_in_at": first_in,
+                    "day_last_event_at": last_ev,
+                    "in_count": in_cnt,
+                    "out_count": out_cnt,
+                    "dwell_minutes": round(dwell_sec / 60.0, 1),
+                    "day_zone_channel_id": ls["channel_id"] if ls else p["last_zone_channel_id"],
+                    "day_zone_name": f"D{ls['channel_id']} · {ls['zone']}" if ls else p["last_zone_name"],
+                    "day_seen_at": ls["seen_at"] if ls else p["last_seen_at"],
+                }
+            )
+
+        in_office = [p for p in enriched_persons if p["day_status"] == "in"]
+        left_today = [p for p in enriched_persons if p["day_status"] == "out" and (p["in_count"] > 0 or p["out_count"] > 0)]
+
+        zone_presence: dict[str, list[dict[str, Any]]] = {}
+        for ch_id, bucket in zone_presence_map.items():
+            items = []
+            for item in bucket.values():
+                items.append({**item, "avatar_url": avatar_map.get(item["person_id"], "")})
+            zone_presence[str(ch_id)] = items
+
+        return {
+            "date": date_str,
+            "is_today": is_today,
+            "in_office_count": len(in_office),
+            "today_arrived_count": len(arrived_ids),
+            "today_in_events": today_in_events,
+            "today_out_events": today_out_events,
+            "in_office_persons": in_office,
+            "left_today_persons": left_today,
+            "all_persons": enriched_persons,
+            "events": events,
+            "zone_presence": zone_presence,
+        }
+
+    def enrich_transcripts_with_persons(
+        self,
+        date_str: str,
+        transcripts: list[dict[str, Any]],
+        *,
+        window_minutes: int = 15,
+    ) -> list[dict[str, Any]]:
+        if not transcripts:
+            return transcripts
+        with self._lock:
+            sightings = self._conn.execute(
+                "SELECT s.person_id, s.person_name, s.channel_id, s.seen_at, p.avatar_path "
+                "FROM person_zone_sightings s LEFT JOIN persons p ON p.id = s.person_id "
+                "WHERE s.date_str = ? ORDER BY s.seen_at ASC",
+                (date_str,),
+            ).fetchall()
+
+        by_ch: dict[int, list[tuple[datetime, int, str, str]]] = {}
+        for r in sightings:
+            try:
+                dt = datetime.fromisoformat(r["seen_at"])
+            except Exception:
+                continue
+            by_ch.setdefault(int(r["channel_id"]), []).append(
+                (dt, int(r["person_id"]), r["person_name"], self._person_image_url(r["avatar_path"] or ""))
+            )
+
+        half_win = timedelta(minutes=window_minutes)
+        for tx in transcripts:
+            ch_id = int(tx.get("channel_id") or 0)
+            cands = by_ch.get(ch_id)
+            if not cands:
+                tx["present_persons"] = []
+                continue
+            try:
+                tx_start = datetime.fromisoformat(tx["start_time"])
+                tx_end = datetime.fromisoformat(tx["end_time"])
+            except Exception:
+                tx["present_persons"] = []
+                continue
+            lo = tx_start - half_win
+            hi = tx_end + half_win
+            matched: dict[int, dict[str, Any]] = {}
+            for dt, pid, pname, av in cands:
+                if lo <= dt <= hi:
+                    matched[pid] = {"person_id": pid, "name": pname, "avatar_url": av}
+            tx["present_persons"] = list(matched.values())
+        return transcripts
 
     def close(self) -> None:
         with self._lock:

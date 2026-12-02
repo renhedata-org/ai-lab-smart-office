@@ -4,6 +4,8 @@ export interface DetectionBox {
   x2: number;
   y2: number;
   conf: number;
+  person_id?: number;
+  person_name?: string;
 }
 
 export interface ChannelItem {
@@ -46,6 +48,7 @@ export interface TranscriptItem {
   audio_path: string;
   has_audio: boolean;
   audio_url: string;
+  present_persons?: Array<{ person_id: number; name: string; avatar_url: string }>;
   created_at: string;
 }
 
@@ -110,6 +113,89 @@ export interface SystemHealth {
   yolo_loaded: boolean;
   yolo_model: string;
   asr_loaded: boolean;
+  face_loaded?: boolean;
+  reid_loaded?: boolean;
+}
+
+export interface PersonItem {
+  id: number;
+  name: string;
+  role: string;
+  is_known: boolean;
+  avatar_path: string;
+  avatar_url: string;
+  status: "in" | "out" | string;
+  day_status?: "in" | "out" | string;
+  last_direction: string;
+  last_event_at: string;
+  last_zone_channel_id: number | null;
+  last_zone_name: string;
+  last_seen_at: string;
+  face_count?: number;
+  body_count?: number;
+  first_in_at?: string;
+  day_last_event_at?: string;
+  in_count?: number;
+  out_count?: number;
+  dwell_minutes?: number;
+  day_zone_channel_id?: number | null;
+  day_zone_name?: string;
+  day_seen_at?: string;
+}
+
+export interface DoorEventItem {
+  id: number;
+  person_id: number;
+  person_name: string;
+  date_str: string;
+  event_time: string;
+  channel_id: number;
+  direction: "in" | "out" | string;
+  match_method: string;
+  match_score: number;
+  snapshot_path: string;
+  snapshot_url: string;
+  face_path: string;
+  face_url: string;
+  track_id: number;
+}
+
+export interface DoorConfig {
+  channel_id: number;
+  enabled: boolean;
+  line_x1: number;
+  line_y1: number;
+  line_x2: number;
+  line_y2: number;
+  in_side: "positive" | "negative" | string;
+  zone_channels: number[];
+  face_threshold: number;
+  reid_threshold: number;
+}
+
+export interface DoorStatus {
+  state: string;
+  channel_id?: number;
+  enabled?: boolean;
+  last_frame_at?: string;
+  last_error?: string;
+  backfill?: { running: boolean; text: string; events_added: number };
+}
+
+export interface PeopleOverviewResponse {
+  date: string;
+  is_today: boolean;
+  in_office_count: number;
+  today_arrived_count: number;
+  today_in_events: number;
+  today_out_events: number;
+  in_office_persons: PersonItem[];
+  left_today_persons: PersonItem[];
+  all_persons: PersonItem[];
+  events: DoorEventItem[];
+  zone_presence: Record<string, Array<{ person_id: number; name: string; seen_at: string; avatar_url: string }>>;
+  door_config: DoorConfig;
+  door_status: DoorStatus;
 }
 
 export interface NvrSegmentItem {
@@ -149,6 +235,11 @@ export interface DashboardData {
   date: string;
   today: string;
   current_total: number;
+  real_in_office_count?: number;
+  today_arrived_count?: number;
+  in_office_persons?: PersonItem[];
+  zone_presence?: Record<string, Array<{ person_id: number; name: string; seen_at: string; avatar_url: string }>>;
+  door_status?: DoorStatus;
   counted_channels: number;
   audio_active_channels: number;
   peak_count: number;
@@ -320,4 +411,51 @@ export const api = {
     requestJson<NvrRecordingsResponse>(
       `/api/channels/${channelId}/nvr-recordings${date ? `?date=${encodeURIComponent(date)}` : ""}`,
     ),
+  peopleOverview: (date?: string) =>
+    requestJson<PeopleOverviewResponse>(
+      `/api/people/overview${date ? `?date=${encodeURIComponent(date)}` : ""}`,
+    ),
+  getDoorConfig: () => requestJson<DoorConfig>("/api/people/door-config"),
+  saveDoorConfig: (cfg: DoorConfig) =>
+    requestJson<DoorConfig>("/api/people/door-config", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+  createPerson: (payload: { name: string; role: string; image_base64?: string }) =>
+    requestJson<PersonItem>("/api/people/persons", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  patchPerson: (personId: number, payload: { name?: string; role?: string; is_known?: boolean }) =>
+    requestJson<PersonItem>(`/api/people/persons/${personId}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  uploadPersonFace: (personId: number, image_base64: string) =>
+    requestJson<{ face_quality: number; image_url: string }>(
+      `/api/people/persons/${personId}/faces`,
+      {
+        method: "POST",
+        body: JSON.stringify({ image_base64 }),
+      },
+    ),
+  setPersonPresence: (personId: number, status: "in" | "out") =>
+    requestJson<PersonItem>(`/api/people/persons/${personId}/presence`, {
+      method: "POST",
+      body: JSON.stringify({ status }),
+    }),
+  mergePersons: (source_id: number, target_id: number) =>
+    requestJson<PersonItem>("/api/people/persons/merge", {
+      method: "POST",
+      body: JSON.stringify({ source_id, target_id }),
+    }),
+  deletePerson: (personId: number) =>
+    requestJson<{ deleted: boolean }>(`/api/people/persons/${personId}`, {
+      method: "DELETE",
+    }),
+  startDoorBackfill: (payload: { date: string; start_time: string; end_time: string }) =>
+    requestJson<{ running: boolean; text: string; events_added: number }>("/api/people/backfill", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

@@ -17,7 +17,7 @@ _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
 def _format_transcript_lines(transcripts: list[dict[str, Any]], max_chars: int = 24000) -> str:
-    """Format chronological transcripts into compact '[HH:MM][通道] 内容' lines."""
+    """Format chronological transcripts into compact '[HH:MM][通道][在场人员] 内容' lines."""
     lines: list[str] = []
     for item in transcripts:
         st = str(item.get("start_time", ""))
@@ -25,7 +25,9 @@ def _format_transcript_lines(transcripts: list[dict[str, Any]], max_chars: int =
         ch_name = item.get("channel_name") or f"通道 D{item.get('channel_id')}"
         text = str(item.get("text", "")).strip()
         if text:
-            lines.append(f"[{hhmm}][{ch_name}] {text}")
+            present = [p.get("name", "") for p in (item.get("present_persons") or []) if p.get("name")]
+            who = f"[在场: {'、'.join(present)}]" if present else ""
+            lines.append(f"[{hhmm}][{ch_name}]{who} {text}")
     joined = "\n".join(lines)
     if len(joined) > max_chars:
         # Keep earliest context + most recent discussions within context budget

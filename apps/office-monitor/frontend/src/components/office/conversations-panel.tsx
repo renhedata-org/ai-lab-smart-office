@@ -310,6 +310,11 @@ export function ConversationsPanel({
                             ? "录音重识别"
                             : "实时拾音"}
                       </AnimatedBadge>
+                      {(item.present_persons || []).map((pp) => (
+                        <AnimatedBadge key={pp.person_id} status="warning" size="sm" showIcon={false}>
+                          {pp.name}
+                        </AnimatedBadge>
+                      ))}
                     </div>
                     <div className="flex items-center gap-2 text-muted-foreground">
                       <span>

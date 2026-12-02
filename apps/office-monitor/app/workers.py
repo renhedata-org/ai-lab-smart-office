@@ -15,12 +15,15 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import cv2
 import numpy as np
 
 from .asr import ASREngine
 from .config import Settings
 from .db import Database
+from .entrance import EntranceMonitorWorker
 from .nvr import AUDIO_FILTER_CHAIN, NVRClient, parse_nvr_timestamp
+from .reid import PersonRecognitionEngine
 from .summarizer import DailySummarizer
 from .vision import PeopleDetector
 
@@ -87,6 +90,7 @@ class MonitorOrchestrator:
         detector: PeopleDetector,
         asr: ASREngine,
         summarizer: DailySummarizer,
+        reid: PersonRecognitionEngine | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -94,7 +98,15 @@ class MonitorOrchestrator:
         self.detector = detector
         self.asr = asr
         self.summarizer = summarizer
+        self.reid = reid
         self.events = EventBus()
+        self.door_worker = (
+            EntranceMonitorWorker(settings, db, nvr, detector, reid, self.events)
+            if reid is not None
+            else None
+        )
+        self._poll_counter = 0
+        self._last_day_reset = ""
 
         self._stop_event = threading.Event()
         self._poll_trigger = threading.Event()
@@ -139,9 +151,15 @@ class MonitorOrchestrator:
         if self.settings.audio_live_enabled:
             self.sync_audio_workers()
 
+        if self.door_worker:
+            self.door_worker.start()
+
     def stop(self) -> None:
         self._stop_event.set()
         self._poll_trigger.set()
+
+        if self.door_worker:
+            self.door_worker.stop()
 
         with self._audio_lock:
             for ch, (ev, _) in list(self._audio_workers.items()):
@@ -202,6 +220,23 @@ class MonitorOrchestrator:
             sampled_at = now_dt.isoformat(timespec="seconds")
             date_str = now_dt.strftime("%Y-%m-%d")
 
+            if self._last_day_reset != date_str:
+                try:
+                    self.db.reset_stale_presence(date_str)
+                except Exception as exc:
+                    logger.warning("Reset stale presence failed: %s", exc)
+                self._last_day_reset = date_str
+
+            self._poll_counter += 1
+            run_zone_reid = (
+                self.reid is not None
+                and self.settings.zone_reid_interval_polls > 0
+                and (self._poll_counter % self.settings.zone_reid_interval_polls == 1)
+            )
+            door_cfg = self.db.get_door_config() if run_zone_reid else {}
+            zone_channels = set(door_cfg.get("zone_channels") or [])
+            ch_meta_map = {c["channel_id"]: c for c in channels}
+
             channel_counts: dict[str, int] = {}
             detections: dict[str, Any] = {}
             total_count = 0
@@ -226,6 +261,54 @@ class MonitorOrchestrator:
                     det = self.detector.detect_jpeg(jpg)
                     det["sampled_at"] = sampled_at
                     det["error"] = ""
+
+                    # Identify known / today's arrived people inside office zones (Scheme B)
+                    if run_zone_reid and ch in zone_channels and det["boxes"]:
+                        arr = np.frombuffer(jpg, dtype=np.uint8)
+                        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                        if bgr is not None:
+                            ch_meta = ch_meta_map.get(ch, {})
+                            for box in det["boxes"]:
+                                feat = self.reid.extract_from_person_box(bgr, box)
+                                ident = self.reid.identify_zone_person(
+                                    date_str=date_str,
+                                    face_vec=feat["face_vec"],
+                                    face_score=feat["face_score"],
+                                    body_vec=feat["body_vec"],
+                                    door_config=door_cfg,
+                                )
+                                if ident:
+                                    box["person_id"] = ident["person_id"]
+                                    box["person_name"] = ident["person_name"]
+                                    self.db.record_zone_sighting(
+                                        person_id=ident["person_id"],
+                                        person_name=ident["person_name"],
+                                        channel_id=ch,
+                                        channel_name=ch_meta.get("name", f"通道 D{ch}"),
+                                        zone=ch_meta.get("zone", "办公区"),
+                                        date_str=date_str,
+                                        seen_at=sampled_at,
+                                        match_method=ident["match_method"],
+                                        match_score=ident["match_score"],
+                                        bbox=box,
+                                    )
+                    else:
+                        # Preserve previous recognized names on non-ReID poll ticks if boxes overlap
+                        with self._cache_lock:
+                            prev_det = self.latest_detections.get(ch)
+                        if prev_det and prev_det.get("boxes") and det["boxes"]:
+                            for box in det["boxes"]:
+                                b_cx = 0.5 * (box["x1"] + box["x2"])
+                                b_cy = 0.5 * (box["y1"] + box["y2"])
+                                for pb in prev_det["boxes"]:
+                                    if pb.get("person_name"):
+                                        p_cx = 0.5 * (pb["x1"] + pb["x2"])
+                                        p_cy = 0.5 * (pb["y1"] + pb["y2"])
+                                        if abs(b_cx - p_cx) <= 0.08 and abs(b_cy - p_cy) <= 0.08:
+                                            box["person_id"] = pb["person_id"]
+                                            box["person_name"] = pb["person_name"]
+                                            break
+
                     with self._cache_lock:
                         self.latest_snapshots[ch] = jpg
                         self.latest_detections[ch] = det
@@ -932,6 +1015,7 @@ class MonitorOrchestrator:
             transcripts = self.db.list_transcripts_chronological(date_str)
             if not transcripts:
                 return None
+            self.db.enrich_transcripts_with_persons(date_str, transcripts)
             md, topics = asyncio.run(self.summarizer.generate_summary(date_str, transcripts, scope=scope))
             saved = self.db.insert_summary(
                 date_str=date_str,

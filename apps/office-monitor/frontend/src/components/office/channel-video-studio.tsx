@@ -49,7 +49,9 @@ function BoxesOverlay({ boxes, visible }: { boxes?: DetectionBox[]; visible?: bo
         const y = Math.round(b.y1 * 1000);
         const w = Math.max(6, Math.round((b.x2 - b.x1) * 1000));
         const h = Math.max(6, Math.round((b.y2 - b.y1) * 1000));
-        const label = `${Math.round((b.conf || 0) * 100)}%`;
+        const confStr = `${Math.round((b.conf || 0) * 100)}%`;
+        const label = b.person_name ? `${b.person_name} ${confStr}` : confStr;
+        const pillW = Math.max(52, Math.min(240, label.length * 13 + 16));
         return (
           <g key={idx}>
             <rect
@@ -62,7 +64,7 @@ function BoxesOverlay({ boxes, visible }: { boxes?: DetectionBox[]; visible?: bo
               strokeWidth={3.5}
               rx={6}
             />
-            <rect x={x} y={Math.max(0, y - 24)} width={52} height={22} fill="#10b981" rx={4} />
+            <rect x={x} y={Math.max(0, y - 24)} width={pillW} height={22} fill="#10b981" rx={4} />
             <text
               x={x + 6}
               y={Math.max(16, y - 7)}

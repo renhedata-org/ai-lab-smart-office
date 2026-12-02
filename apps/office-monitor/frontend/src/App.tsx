@@ -9,6 +9,7 @@ import {
   Moon,
   RefreshCw,
   Sun,
+  UserCheck,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
@@ -25,6 +26,7 @@ import { AssistantPanel } from "@/components/office/assistant-panel";
 import { ConversationsPanel } from "@/components/office/conversations-panel";
 import { LoginScreen } from "@/components/office/login-screen";
 import { OverviewPanel } from "@/components/office/overview-panel";
+import { PeoplePanel } from "@/components/office/people-panel";
 import { PlaybackPanel } from "@/components/office/playback-panel";
 import { RecordingsPanel } from "@/components/office/recordings-panel";
 import { WorkspaceShell } from "@/components/workspace/workspace-shell";
@@ -48,13 +50,20 @@ import {
   type TranscriptItem,
 } from "@/lib/api";
 
-type SectionId = "overview" | "playback" | "conversations" | "recordings" | "assistant";
+type SectionId = "overview" | "people" | "playback" | "conversations" | "recordings" | "assistant";
 
 const TABS: WorkspaceTab[] = [
   {
     id: "overview",
     title: "实时人数与画面",
     icon: <Camera className="size-3.5" />,
+    pinned: true,
+    closable: false,
+  },
+  {
+    id: "people",
+    title: "人员与出入",
+    icon: <UserCheck className="size-3.5" />,
     pinned: true,
     closable: false,
   },
@@ -98,6 +107,7 @@ export default function App() {
   const [refreshBtnState, setRefreshBtnState] = useState<ButtonState>("idle");
   const [isDark, setIsDark] = useState(true);
   const [playbackJump, setPlaybackJump] = useState<PlaybackJumpTarget | null>(null);
+  const [peopleRefreshSignal, setPeopleRefreshSignal] = useState(0);
 
   const { toasts, showToast, dismissToast } = useAnimatedToastStack({
     defaultDuration: 3200,
@@ -217,6 +227,20 @@ export default function App() {
       }
     });
 
+    es.addEventListener("door_event", () => {
+      setPeopleRefreshSignal((n) => n + 1);
+      if (!selectedDate || selectedDate === dashboard?.today) {
+        fetchDashboard().catch(() => {});
+      }
+    });
+
+    es.addEventListener("person_update", () => {
+      setPeopleRefreshSignal((n) => n + 1);
+      if (!selectedDate || selectedDate === dashboard?.today) {
+        fetchDashboard().catch(() => {});
+      }
+    });
+
     return () => {
       es.close();
       setSseOnline(false);
@@ -303,6 +327,12 @@ export default function App() {
           label: "实时人数与画面",
           icon: <Camera />,
           badge: dashboard ? `${dashboard.current_total}人` : undefined,
+        },
+        {
+          id: "people",
+          label: "人员与出入",
+          icon: <UserCheck />,
+          badge: dashboard?.real_in_office_count !== undefined ? `${dashboard.real_in_office_count}在岗` : undefined,
         },
         {
           id: "playback",
@@ -455,6 +485,14 @@ export default function App() {
             snapshotNonce={snapshotNonce}
             onReload={() => fetchDashboard()}
             onJumpToPlayback={(channelId) => handleJumpToVideo(channelId)}
+            onToast={notify}
+          />
+        ) : activeSection === "people" ? (
+          <PeoplePanel
+            date={dashboard.date}
+            channels={dashboard.channels}
+            refreshSignal={peopleRefreshSignal}
+            onJumpToVideo={(channelId, iso) => handleJumpToVideo(channelId, iso)}
             onToast={notify}
           />
         ) : activeSection === "playback" ? (

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 from contextlib import asynccontextmanager
@@ -26,6 +27,7 @@ from .auth import (
 from .config import get_settings
 from .db import Database
 from .nvr import NVRClient
+from .reid import PersonRecognitionEngine
 from .summarizer import DailySummarizer
 from .video import LiveStreamHub, PlaybackStreamManager
 from .vision import PeopleDetector
@@ -72,6 +74,50 @@ class ChatRequest(BaseModel):
     channel_id: int | None = None
 
 
+class PersonCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=40)
+    role: str = Field(default="同事", max_length=40)
+    image_base64: str | None = None
+
+
+class PersonPatchRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=40)
+    role: str | None = Field(default=None, max_length=40)
+    is_known: bool | None = None
+
+
+class FaceUploadRequest(BaseModel):
+    image_base64: str = Field(min_length=16)
+
+
+class PresencePatchRequest(BaseModel):
+    status: str = Field(pattern="^(in|out)$")
+
+
+class PersonMergeRequest(BaseModel):
+    source_id: int
+    target_id: int
+
+
+class DoorConfigUpdateRequest(BaseModel):
+    channel_id: int = 6
+    enabled: bool = True
+    line_x1: float = 0.44
+    line_y1: float = 0.57
+    line_x2: float = 0.59
+    line_y2: float = 0.35
+    in_side: str = "positive"
+    zone_channels: list[int] = Field(default_factory=lambda: [3, 7, 1, 2, 4, 8])
+    face_threshold: float = 0.42
+    reid_threshold: float = 0.62
+
+
+class DoorBackfillRequest(BaseModel):
+    date: str | None = None
+    start_time: str = "08:00"
+    end_time: str = "23:59"
+
+
 def _today_str() -> str:
     settings = get_settings()
     return datetime.now(settings.tz).strftime("%Y-%m-%d")
@@ -102,7 +148,8 @@ async def lifespan(app: FastAPI):
         min_rms=settings.audio_min_rms,
     )
     summarizer = DailySummarizer(settings)
-    orchestrator = MonitorOrchestrator(settings, db, nvr, detector, asr, summarizer)
+    reid = PersonRecognitionEngine(settings, db)
+    orchestrator = MonitorOrchestrator(settings, db, nvr, detector, asr, summarizer, reid=reid)
     video_hub = LiveStreamHub(nvr)
     playback_mgr = PlaybackStreamManager(nvr, settings)
 
@@ -112,6 +159,7 @@ async def lifespan(app: FastAPI):
     app.state.detector = detector
     app.state.asr = asr
     app.state.summarizer = summarizer
+    app.state.reid = reid
     app.state.orchestrator = orchestrator
     app.state.video_hub = video_hub
     app.state.playback_mgr = playback_mgr
@@ -158,10 +206,12 @@ def health(request: Request) -> dict[str, Any]:
     asr: ASREngine = request.app.state.asr
     summarizer: DailySummarizer = request.app.state.summarizer
     orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    reid: PersonRecognitionEngine = request.app.state.reid
 
     nvr_info = nvr.check_health()
     llm_info = summarizer.check_health()
     asr_info = asr.check_health()
+    door_status = orchestrator.door_worker.get_status() if orchestrator.door_worker else {"state": "disabled"}
     return {
         "status": "ok",
         "time": datetime.now(request.app.state.settings.tz).isoformat(timespec="seconds"),
@@ -171,6 +221,9 @@ def health(request: Request) -> dict[str, Any]:
         "llm_model": llm_info["model"],
         "yolo_loaded": detector.loaded,
         "yolo_model": detector.model_path_used,
+        "face_loaded": reid.face_loaded,
+        "reid_loaded": reid.reid_loaded,
+        "door_state": door_status.get("state", "stopped"),
         "asr_loaded": asr.loaded,
         "asr_reachable": asr_info["reachable"],
         "asr_model": asr_info["model"],
@@ -253,11 +306,14 @@ def get_dashboard(
     avg_count = round(sum(counts_series) / len(counts_series), 1) if counts_series else float(current_total)
 
     transcripts = db.list_transcripts(target_date, limit=300)
+    db.enrich_transcripts_with_persons(target_date, transcripts)
     transcript_count = db.count_transcripts(target_date)
     recordings = db.list_audio_recordings(target_date, limit=200)
     recording_count = db.count_audio_recordings(target_date)
     latest_summary = db.get_latest_summary(target_date, scope="all")
     jobs = db.list_backfill_jobs(limit=10)
+    people_overview = db.get_person_daily_overview(target_date)
+    door_status = orchestrator.door_worker.get_status() if orchestrator.door_worker else {"state": "disabled"}
 
     nvr_health = nvr.check_health()
     llm_health = summarizer.check_health()
@@ -267,6 +323,11 @@ def get_dashboard(
         "date": target_date,
         "today": _today_str(),
         "current_total": current_total,
+        "real_in_office_count": people_overview["in_office_count"],
+        "today_arrived_count": people_overview["today_arrived_count"],
+        "in_office_persons": people_overview["in_office_persons"],
+        "zone_presence": people_overview["zone_presence"],
+        "door_status": door_status,
         "counted_channels": counted_channels,
         "audio_active_channels": audio_active_channels,
         "peak_count": peak_count,
@@ -288,6 +349,8 @@ def get_dashboard(
             "yolo_loaded": detector.loaded,
             "yolo_model": detector.model_path_used,
             "asr_loaded": asr.loaded,
+            "face_loaded": request.app.state.reid.face_loaded,
+            "reid_loaded": request.app.state.reid.reid_loaded,
         },
     }
 
@@ -518,6 +581,7 @@ def list_transcripts(
     db: Database = request.app.state.db
     target_date = date or _today_str()
     items = db.list_transcripts(target_date, channel_id=channel_id, query=q, limit=limit)
+    db.enrich_transcripts_with_persons(target_date, items)
     return {"date": target_date, "total": db.count_transcripts(target_date), "items": items}
 
 
@@ -623,6 +687,7 @@ async def generate_summary(
     target_date = payload.date or _today_str()
     scope = f"channel_{payload.channel_id}" if payload.channel_id else "all"
     transcripts = db.list_transcripts_chronological(target_date, channel_id=payload.channel_id)
+    db.enrich_transcripts_with_persons(target_date, transcripts)
 
     try:
         md, topics = await summarizer.generate_summary(target_date, transcripts, scope=scope)
@@ -683,6 +748,7 @@ async def chat_with_transcripts(
     summarizer: DailySummarizer = request.app.state.summarizer
     target_date = payload.date or _today_str()
     transcripts = db.list_transcripts_chronological(target_date, channel_id=payload.channel_id)
+    db.enrich_transcripts_with_persons(target_date, transcripts)
 
     try:
         answer = await summarizer.answer_question(target_date, payload.question, transcripts)
@@ -695,6 +761,215 @@ async def chat_with_transcripts(
         "answer": answer,
         "transcript_count": len(transcripts),
     }
+
+
+def _decode_base64_image(raw_b64: str) -> bytes:
+    cleaned = raw_b64.strip()
+    if "," in cleaned and cleaned.lower().startswith("data:"):
+        cleaned = cleaned.split(",", 1)[1]
+    try:
+        data = base64.b64decode(cleaned, validate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="无效的 Base64 图片数据") from exc
+    if not data or len(data) > 12 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="图片大小无效（最大支持 12 MB）")
+    return data
+
+
+@app.get("/api/people/overview")
+def people_overview(
+    request: Request,
+    date: str | None = Query(default=None),
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    target_date = date or _today_str()
+    ov = db.get_person_daily_overview(target_date)
+    ov["door_config"] = db.get_door_config()
+    ov["door_status"] = orchestrator.door_worker.get_status() if orchestrator.door_worker else {"state": "disabled"}
+    return ov
+
+
+@app.get("/api/people/door-config")
+def get_door_config(request: Request, _: str = Depends(require_auth)) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    return db.get_door_config()
+
+
+@app.put("/api/people/door-config")
+def put_door_config(
+    payload: DoorConfigUpdateRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    saved = db.save_door_config(payload.model_dump())
+    if orchestrator.door_worker:
+        orchestrator.door_worker.reload_config()
+    return saved
+
+
+@app.post("/api/people/persons")
+def create_person_profile(
+    payload: PersonCreateRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    reid: PersonRecognitionEngine = request.app.state.reid
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    created = db.create_person(payload.name, role=payload.role, is_known=True, status="out")
+    if payload.image_base64:
+        try:
+            raw_bytes = _decode_base64_image(payload.image_base64)
+            reid.save_uploaded_avatar_and_face(int(created["id"]), raw_bytes, source="manual_create")
+        except Exception as exc:
+            rel_paths = db.delete_person(int(created["id"]))
+            for rp in rel_paths:
+                abs_p = (request.app.state.settings.data_path / rp).resolve()
+                if abs_p.is_file():
+                    abs_p.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    orchestrator.events.publish("person_update", {"person_id": created["id"]})
+    return db.get_person(int(created["id"])) or created
+
+
+@app.patch("/api/people/persons/{person_id}")
+def patch_person_profile(
+    person_id: int,
+    payload: PersonPatchRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    # Naming a cluster marks it known by default unless explicitly overridden
+    is_known = payload.is_known
+    if is_known is None and payload.name is not None:
+        is_known = True
+    updated = db.update_person(
+        person_id,
+        name=payload.name,
+        role=payload.role,
+        is_known=is_known,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="未找到该人物")
+    orchestrator.events.publish("person_update", {"person_id": person_id})
+    return updated
+
+
+@app.post("/api/people/persons/{person_id}/faces")
+def upload_person_face(
+    person_id: int,
+    payload: FaceUploadRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    reid: PersonRecognitionEngine = request.app.state.reid
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    if not db.get_person(person_id):
+        raise HTTPException(status_code=404, detail="未找到该人物")
+    raw_bytes = _decode_base64_image(payload.image_base64)
+    try:
+        res = reid.save_uploaded_avatar_and_face(person_id, raw_bytes, source="manual_upload")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.update_person(person_id, is_known=True)
+    orchestrator.events.publish("person_update", {"person_id": person_id})
+    return res
+
+
+@app.post("/api/people/persons/{person_id}/presence")
+def update_person_presence(
+    person_id: int,
+    payload: PresencePatchRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    updated = db.set_person_presence_manual(person_id, payload.status)
+    if not updated:
+        raise HTTPException(status_code=404, detail="未找到该人物")
+    orchestrator.events.publish("person_update", {"person_id": person_id})
+    return updated
+
+
+@app.post("/api/people/persons/merge")
+def merge_persons_endpoint(
+    payload: PersonMergeRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    merged = db.merge_persons(payload.source_id, payload.target_id)
+    if not merged:
+        raise HTTPException(status_code=404, detail="源人物或目标人物不存在")
+    orchestrator.events.publish("person_update", {"person_id": payload.target_id})
+    return merged
+
+
+@app.delete("/api/people/persons/{person_id}")
+def delete_person_endpoint(
+    person_id: int,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, bool]:
+    db: Database = request.app.state.db
+    settings = request.app.state.settings
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    if not db.get_person(person_id):
+        raise HTTPException(status_code=404, detail="未找到该人物")
+    rel_paths = db.delete_person(person_id)
+    persons_root = settings.persons_path.resolve()
+    for rp in rel_paths:
+        abs_p = (settings.data_path / rp).resolve()
+        if abs_p.is_relative_to(persons_root) and abs_p.is_file():
+            abs_p.unlink(missing_ok=True)
+    orchestrator.events.publish("person_update", {"person_id": person_id})
+    return {"deleted": True}
+
+
+@app.post("/api/people/backfill")
+def start_door_backfill_endpoint(
+    payload: DoorBackfillRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    if not orchestrator.door_worker:
+        raise HTTPException(status_code=503, detail="大门分析引擎未启用")
+    target_date = payload.date or _today_str()
+    try:
+        return orchestrator.door_worker.start_door_backfill(
+            target_date,
+            start_hhmm=payload.start_time,
+            end_hhmm=payload.end_time,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@app.get("/api/people/images/{subpath:path}")
+def get_person_image(
+    subpath: str,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> FileResponse:
+    settings = request.app.state.settings
+    clean = subpath.lstrip("/")
+    if clean.startswith("persons/"):
+        clean = clean[len("persons/") :]
+    abs_path = (settings.persons_path / clean).resolve()
+    root_resolved = settings.persons_path.resolve()
+    if not abs_path.is_relative_to(root_resolved) or not abs_path.is_file():
+        raise HTTPException(status_code=404, detail="图片不存在")
+    return FileResponse(str(abs_path), media_type="image/jpeg")
 
 
 @app.get("/api/events")

@@ -50,7 +50,9 @@ function BoxesSvg({ boxes, visible }: { boxes: DetectionBox[]; visible: boolean 
         const y = Math.round(b.y1 * 1000);
         const w = Math.max(6, Math.round((b.x2 - b.x1) * 1000));
         const h = Math.max(6, Math.round((b.y2 - b.y1) * 1000));
-        const label = `${Math.round((b.conf || 0) * 100)}%`;
+        const confStr = `${Math.round((b.conf || 0) * 100)}%`;
+        const label = b.person_name ? `${b.person_name} ${confStr}` : confStr;
+        const pillW = Math.max(56, Math.min(260, label.length * 14 + 18));
         return (
           <g key={idx}>
             <rect
@@ -63,7 +65,7 @@ function BoxesSvg({ boxes, visible }: { boxes: DetectionBox[]; visible: boolean 
               strokeWidth={4}
               rx={6}
             />
-            <rect x={x} y={Math.max(0, y - 26)} width={56} height={24} fill="#10b981" rx={4} />
+            <rect x={x} y={Math.max(0, y - 26)} width={pillW} height={24} fill="#10b981" rx={4} />
             <text
               x={x + 7}
               y={Math.max(17, y - 8)}
@@ -85,6 +87,7 @@ function ChannelCard({
   snapshotNonce,
   showBoxes,
   useLiveVideo,
+  zonePersons,
   onOpenModal,
   onJumpToPlayback,
   onReload,
@@ -94,6 +97,7 @@ function ChannelCard({
   snapshotNonce: number;
   showBoxes: boolean;
   useLiveVideo: boolean;
+  zonePersons: Array<{ person_id: number; name: string }>;
   onOpenModal: (ch: ChannelItem) => void;
   onJumpToPlayback: (channelId: number) => void;
   onReload: () => Promise<void>;
@@ -254,6 +258,17 @@ function ChannelCard({
           </AnimatedBadge>
         </div>
 
+        {zonePersons.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1 pt-0.5 text-[11px]">
+            <span className="text-muted-foreground">在场人物:</span>
+            {zonePersons.slice(0, 4).map((zp) => (
+              <AnimatedBadge key={zp.person_id} status="info" size="sm" showIcon={false}>
+                {zp.name}
+              </AnimatedBadge>
+            ))}
+          </div>
+        )}
+
         {channel.vision_error && (
           <p className="text-xs text-destructive">画面异常: {channel.vision_error}</p>
         )}
@@ -302,16 +317,21 @@ export function OverviewPanel({
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <Card size="compact" className="border-primary/40 bg-primary/5">
           <CardHeader>
-            <CardDescription>当前办公室总人数</CardDescription>
+            <CardDescription>真实在办公室人数（D6 核定）</CardDescription>
             <CardTitle className="text-3xl font-bold">
-              <AnimatedNumber value={dashboard.current_total} /> 人
+              <AnimatedNumber value={dashboard.real_in_office_count ?? dashboard.current_total} /> 人
             </CardTitle>
             <CardAction>
               <Users className="size-5 text-primary" />
             </CardAction>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">
-            已计入 {dashboard.counted_channels} 路通道 · 更新于 {formatTimeShort(dashboard.last_poll_at)}
+            画面累计检出 {dashboard.current_total} 人 ·{" "}
+            {(dashboard.in_office_persons?.length ?? 0) > 0
+              ? `在岗: ${dashboard.in_office_persons!.slice(0, 4).map((p) => p.name).join("、")}${
+                  dashboard.in_office_persons!.length > 4 ? " 等" : ""
+                }`
+              : `更新于 ${formatTimeShort(dashboard.last_poll_at)}`}
           </CardContent>
         </Card>
 
@@ -430,6 +450,7 @@ export function OverviewPanel({
               snapshotNonce={snapshotNonce}
               showBoxes={showBoxes}
               useLiveVideo={viewMode === "video" && activeModalChannel === null}
+              zonePersons={dashboard.zone_presence?.[String(ch.channel_id)] ?? []}
               onOpenModal={(item) => {
                 setModalChannel(item);
                 setModalLiveTick(Date.now());

@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     yolo_conf: float = Field(default=0.20, ge=0.05, le=0.95)
     yolo_imgsz: int = Field(default=1280)
 
+    door_channel_id: int = Field(default=6)
+    door_analysis_enabled: bool = Field(default=True)
+    door_fps: int = Field(default=5, ge=2, le=10)
+    zone_reid_interval_polls: int = Field(default=2, ge=1, le=20)
+
     audio_live_enabled: bool = Field(default=True)
     audio_vad_threshold: float = Field(default=0.20, ge=0.1, le=0.95)
     audio_min_speech_sec: float = Field(default=0.5)
@@ -93,6 +98,14 @@ class Settings(BaseSettings):
         """Ensure and return recordings root directory path."""
         p = self.data_path / "recordings"
         p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def persons_path(self) -> Path:
+        """Ensure and return persons/entrance image storage root path."""
+        p = self.data_path / "persons"
+        for sub in ("avatars", "faces", "events"):
+            (p / sub).mkdir(parents=True, exist_ok=True)
         return p
 
     @property
