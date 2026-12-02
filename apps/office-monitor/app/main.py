@@ -9,7 +9,7 @@ import logging
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
@@ -116,6 +116,10 @@ class DoorBackfillRequest(BaseModel):
     date: str | None = None
     start_time: str = "08:00"
     end_time: str = "23:59"
+
+
+class DoorEventPatchRequest(BaseModel):
+    direction: Literal["in", "out"]
 
 
 def _today_str() -> str:
@@ -932,6 +936,44 @@ def delete_person_endpoint(
         if abs_p.is_relative_to(persons_root) and abs_p.is_file():
             abs_p.unlink(missing_ok=True)
     orchestrator.events.publish("person_update", {"person_id": person_id})
+    return {"deleted": True}
+
+
+@app.patch("/api/people/events/{event_id}")
+def patch_door_event_endpoint(
+    event_id: int,
+    payload: DoorEventPatchRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    updated = db.update_door_event_direction(event_id, payload.direction)
+    if not updated:
+        raise HTTPException(status_code=404, detail="未找到该出入记录")
+    orchestrator.events.publish("person_update", {"person_id": updated["person_id"], "event_id": event_id})
+    return updated
+
+
+@app.delete("/api/people/events/{event_id}")
+def delete_door_event_endpoint(
+    event_id: int,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, bool]:
+    db: Database = request.app.state.db
+    settings = request.app.state.settings
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    res = db.delete_door_event(event_id)
+    if not res:
+        raise HTTPException(status_code=404, detail="未找到该出入记录")
+    person_id, rel_paths = res
+    persons_root = settings.persons_path.resolve()
+    for rp in rel_paths:
+        abs_p = (settings.data_path / rp).resolve()
+        if abs_p.is_relative_to(persons_root) and abs_p.is_file():
+            abs_p.unlink(missing_ok=True)
+    orchestrator.events.publish("person_update", {"person_id": person_id, "event_id": event_id})
     return {"deleted": True}
 
 

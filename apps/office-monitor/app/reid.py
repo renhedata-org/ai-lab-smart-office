@@ -207,6 +207,11 @@ class SCRFDFaceDetector:
 
             # Score frontal symmetry + size + sharpness so profile/tiny backs don't pollute templates
             eye_dist = abs(float(kps[1][0] - kps[0][0]))
+            eye_mid_y = 0.5 * (float(kps[0][1]) + float(kps[1][1]))
+            mouth_mid_y = 0.5 * (float(kps[3][1]) + float(kps[4][1]))
+            if conf_thresh >= 0.45 and (eye_dist < fw_px * 0.20 or mouth_mid_y <= eye_mid_y):
+                continue
+
             nose_x = float(kps[2][0])
             eyes_mid = 0.5 * (float(kps[0][0]) + float(kps[1][0]))
             frontal_ratio = 1.0 - min(1.0, abs(nose_x - eyes_mid) / max(1.0, fw_px * 0.45))
@@ -402,7 +407,7 @@ class PersonRecognitionEngine:
             # Upper 60% of person box captures face even on full-body crops with higher effective pixel density
             uh = max(20, int(ctx_crop.shape[0] * 0.60))
             head_roi = ctx_crop[:uh, :]
-            faces = self.face_det.detect(head_roi, conf_thresh=0.45)
+            faces = self.face_det.detect(head_roi, conf_thresh=0.50)
             if faces:
                 best = faces[0]
                 aligned = self.face_det.align_face_112(head_roi, best["kps"])
@@ -539,35 +544,72 @@ class PersonRecognitionEngine:
         match_method = "new_unknown"
         match_score = 0.0
 
+        face_rows = self.db.list_embeddings_by_kind("face")
+        pids_with_face = {int(r["person_id"]) for r in face_rows}
+        face_sim_by_pid: dict[int, float] = {}
+        if face_vec is not None:
+            for r in face_rows:
+                pid_r = int(r["person_id"])
+                stored = np.frombuffer(r["vector_blob"], dtype=np.float32)
+                if stored.size != face_vec.size:
+                    continue
+                sim = float(np.dot(face_vec, stored))
+                if pid_r not in face_sim_by_pid or sim > face_sim_by_pid[pid_r]:
+                    face_sim_by_pid[pid_r] = sim
+
         # 1. Face matching first when a decent face is captured
         if face_vec is not None and face_score >= 0.45:
-            face_rows = self.db.list_embeddings_by_kind("face")
             pid, pname, f_sim = self._match_embedding(face_vec, face_rows)
             if pid is not None and f_sim >= face_thresh:
                 person_id, person_name = pid, pname
                 match_method, match_score = "face", f_sim
 
         # 2. Same-day clothing Re-ID fallback (crucial for exit back-views)
-        if person_id is None and body_vec is not None:
+        body_rows: list[dict[str, Any]] = []
+        if body_vec is not None:
             body_rows = self.db.list_embeddings_by_kind("body_day", date_str=date_str)
+
+        if person_id is None and body_vec is not None and body_rows:
+            candidate_body_rows = body_rows
+            if face_vec is not None and face_score >= 0.48:
+                min_compat = max(0.28, face_thresh - 0.12)
+                candidate_body_rows = [
+                    r
+                    for r in body_rows
+                    if int(r["person_id"]) not in pids_with_face
+                    or face_sim_by_pid.get(int(r["person_id"]), -1.0) >= min_compat
+                ]
+
             if direction == "out":
                 # Prioritize matching among people currently marked IN office
-                pid, pname, b_sim = self._match_embedding(body_vec, body_rows, prefer_status="in")
+                pid, pname, b_sim = self._match_embedding(body_vec, candidate_body_rows, prefer_status="in")
                 if pid is not None and b_sim >= max(0.45, reid_thresh - 0.04):
                     person_id, person_name = pid, pname
                     match_method, match_score = "reid_day", b_sim
                 else:
-                    pid2, pname2, b_sim2 = self._match_embedding(body_vec, body_rows)
+                    pid2, pname2, b_sim2 = self._match_embedding(body_vec, candidate_body_rows)
                     if pid2 is not None and b_sim2 >= reid_thresh:
                         person_id, person_name = pid2, pname2
                         match_method, match_score = "reid_day", b_sim2
             else:
-                # For entry, avoid merging a distinct clear face into another person on weak body match
+                # For entry, prefer people currently OUT (returning colleagues) and avoid collapsing
+                # multiple distinct IN arrivals with similar coats into one cluster.
                 in_reid_thresh = min(0.85, reid_thresh + (0.06 if face_vec is not None else 0.0))
-                pid, pname, b_sim = self._match_embedding(body_vec, body_rows)
+                out_rows = [r for r in candidate_body_rows if r.get("person_status") == "out"]
+                pid, pname, b_sim = self._match_embedding(body_vec, out_rows)
                 if pid is not None and b_sim >= in_reid_thresh:
                     person_id, person_name = pid, pname
                     match_method, match_score = "reid_day", b_sim
+                else:
+                    no_face_in_rows = [
+                        r
+                        for r in candidate_body_rows
+                        if r.get("person_status") == "in" and int(r["person_id"]) not in pids_with_face
+                    ]
+                    pid2, pname2, b_sim2 = self._match_embedding(body_vec, no_face_in_rows)
+                    if pid2 is not None and b_sim2 >= max(0.84, reid_thresh + 0.20):
+                        person_id, person_name = pid2, pname2
+                        match_method, match_score = "reid_day", b_sim2
 
         # 3. Create new unknown cluster if unmatched
         ts_tag = event_dt.strftime("%H%M%S")
@@ -588,8 +630,13 @@ class PersonRecognitionEngine:
         if body_crop is not None and body_crop.size > 0:
             snap_rel = self._save_jpeg(f"events/{date_str}/p{person_id}_{ts_tag}_{uid}_body.jpg", body_crop)
 
-        # Save / update templates
-        if face_vec is not None and face_score >= 0.56:
+        # Save / update templates (prevent Re-ID-only merges from poisoning existing face clusters)
+        allow_face_save = (
+            face_vec is not None
+            and face_score >= 0.56
+            and (match_method in ("face", "new_unknown") or person_id not in pids_with_face)
+        )
+        if allow_face_save:
             self.db.add_person_embedding(
                 person_id=person_id,
                 kind="face",
@@ -599,7 +646,8 @@ class PersonRecognitionEngine:
                 image_path=face_rel,
                 source="door",
             )
-        if body_vec is not None:
+        person_body_count = sum(1 for r in body_rows if int(r["person_id"]) == person_id)
+        if body_vec is not None and (match_method != "reid_day" or person_body_count < 4):
             q_body = 0.8 + min(0.2, face_score * 0.2) if direction == "in" else 0.7
             self.db.add_person_embedding(
                 person_id=person_id,

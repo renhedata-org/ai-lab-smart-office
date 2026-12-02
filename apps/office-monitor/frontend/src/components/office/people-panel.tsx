@@ -252,6 +252,34 @@ export function PeoplePanel({
     }
   };
 
+  const handleToggleEventDirection = async (ev: {
+    id: number;
+    person_name: string;
+    direction: string;
+  }) => {
+    const next: "in" | "out" = ev.direction === "in" ? "out" : "in";
+    try {
+      await api.updateDoorEventDirection(ev.id, next);
+      onToast(
+        `已将「${ev.person_name}」该条记录更正为${next === "in" ? "进入" : "离开"}`,
+        "success",
+      );
+      await loadOverview();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "更正方向失败", "error");
+    }
+  };
+
+  const handleDeleteEvent = async (ev: { id: number; person_name: string }) => {
+    try {
+      await api.deleteDoorEvent(ev.id);
+      onToast(`已删除「${ev.person_name}」的该条出入记录`, "info");
+      await loadOverview();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "删除记录失败", "error");
+    }
+  };
+
   const handleFaceFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
@@ -676,16 +704,39 @@ export function PeoplePanel({
                         </div>
                       </div>
 
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => onJumpToVideo(ev.channel_id, ev.event_time)}
-                        className="h-8 shrink-0 rounded-lg px-2.5 text-xs"
-                      >
-                        <Video className="size-3.5" />
-                        回看录像
-                      </Button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleToggleEventDirection(ev)}
+                          title={ev.direction === "in" ? "纠正为离开" : "纠正为进入"}
+                          className="h-8 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground"
+                        >
+                          <ArrowLeftRight className="size-3.5" />
+                          {ev.direction === "in" ? "改为离开" : "改为进入"}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => onJumpToVideo(ev.channel_id, ev.event_time)}
+                          className="h-8 rounded-lg px-2.5 text-xs"
+                        >
+                          <Video className="size-3.5" />
+                          回看录像
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => handleDeleteEvent(ev)}
+                          title="删除此条记录"
+                          className="h-8 w-8 rounded-lg p-0 text-muted-foreground hover:text-destructive"
+                        >
+                          <Trash2 className="size-3.5" />
+                        </Button>
+                      </div>
                     </div>
                   ))
                 )}

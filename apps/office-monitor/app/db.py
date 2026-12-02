@@ -1222,6 +1222,57 @@ class Database:
             row = self._conn.execute("SELECT * FROM door_events WHERE id = ?", (ev_id,)).fetchone()
         return self._enrich_door_event(dict(row))
 
+    def _recompute_person_status_locked(self, person_id: int) -> None:
+        """Recompute persons.status / last_direction / last_event_at from remaining door_events."""
+        now = self._now_iso()
+        latest = self._conn.execute(
+            "SELECT direction, event_time FROM door_events WHERE person_id = ? "
+            "ORDER BY event_time DESC, id DESC LIMIT 1",
+            (person_id,),
+        ).fetchone()
+        if latest:
+            self._conn.execute(
+                "UPDATE persons SET status = ?, last_direction = ?, last_event_at = ?, updated_at = ? WHERE id = ?",
+                (latest["direction"], latest["direction"], latest["event_time"], now, person_id),
+            )
+        else:
+            self._conn.execute(
+                "UPDATE persons SET status = 'out', last_direction = '', last_event_at = '', updated_at = ? WHERE id = ?",
+                (now, person_id),
+            )
+
+    def update_door_event_direction(self, event_id: int, direction: str) -> dict[str, Any] | None:
+        if direction not in ("in", "out"):
+            raise ValueError("direction must be 'in' or 'out'")
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM door_events WHERE id = ?", (event_id,)).fetchone()
+            if not row:
+                return None
+            person_id = int(row["person_id"])
+            self._conn.execute(
+                "UPDATE door_events SET direction = ? WHERE id = ?",
+                (direction, event_id),
+            )
+            self._recompute_person_status_locked(person_id)
+            self._conn.commit()
+            updated = self._conn.execute("SELECT * FROM door_events WHERE id = ?", (event_id,)).fetchone()
+        return self._enrich_door_event(dict(updated)) if updated else None
+
+    def delete_door_event(self, event_id: int) -> tuple[int, list[str]] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT person_id, snapshot_path, face_path FROM door_events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+            if not row:
+                return None
+            person_id = int(row["person_id"])
+            rel_paths = [p for p in (row["snapshot_path"], row["face_path"]) if p]
+            self._conn.execute("DELETE FROM door_events WHERE id = ?", (event_id,))
+            self._recompute_person_status_locked(person_id)
+            self._conn.commit()
+        return person_id, rel_paths
+
     def list_door_events(self, date_str: str, limit: int = 200) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(

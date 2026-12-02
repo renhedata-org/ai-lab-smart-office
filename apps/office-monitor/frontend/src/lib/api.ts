@@ -453,6 +453,15 @@ export const api = {
     requestJson<{ deleted: boolean }>(`/api/people/persons/${personId}`, {
       method: "DELETE",
     }),
+  updateDoorEventDirection: (eventId: number, direction: "in" | "out") =>
+    requestJson<DoorEventItem>(`/api/people/events/${eventId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ direction }),
+    }),
+  deleteDoorEvent: (eventId: number) =>
+    requestJson<{ deleted: boolean }>(`/api/people/events/${eventId}`, {
+      method: "DELETE",
+    }),
   startDoorBackfill: (payload: { date: string; start_time: string; end_time: string }) =>
     requestJson<{ running: boolean; text: string; events_added: number }>("/api/people/backfill", {
       method: "POST",

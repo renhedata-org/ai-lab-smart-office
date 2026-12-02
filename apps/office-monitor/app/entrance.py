@@ -46,7 +46,7 @@ def _bbox_iou(a: tuple[float, float, float, float], b: tuple[float, float, float
     return inter / (area_a + area_b - inter + 1e-6)
 
 
-def _line_side_and_proj(
+def _line_dist_and_proj(
     px: float,
     py: float,
     x1: float,
@@ -54,7 +54,7 @@ def _line_side_and_proj(
     x2: float,
     y2: float,
 ) -> tuple[float, float]:
-    """Return signed side scalar and normalized segment projection t in (-inf, +inf)."""
+    """Return scale-invariant signed distance to door segment and normalized projection t."""
     vx = x2 - x1
     vy = y2 - y1
     len_sq = vx * vx + vy * vy
@@ -62,7 +62,7 @@ def _line_side_and_proj(
         return 0.0, 0.5
     cross = vx * (py - y1) - vy * (px - x1)
     proj = ((px - x1) * vx + (py - y1) * vy) / len_sq
-    return cross, proj
+    return cross / (len_sq ** 0.5), proj
 
 
 @dataclass
@@ -73,23 +73,39 @@ class _Track:
     last_seen_ts: float
     hits: int = 1
     misses: int = 0
-    initial_side: int = 0
-    last_side: int = 0
-    same_side_streak: int = 0
+    door_side: int = 0
+    door_side_hits: int = 0
+    door_anchor_dist: float = 0.0
+    door_anchor_proj: float = 0.5
+    opp_side_streak: int = 0
+    opp_max_depth: float = 0.0
+    opp_first_ts: float = 0.0
+    opp_first_dt: datetime = field(default_factory=lambda: datetime.now())
+    opp_last_dist: float = 0.0
+    opp_last_proj: float = 0.5
     pending_direction: str = ""
     crossed_ts: float = 0.0
-    emitted: bool = False
+    last_emitted_ts: float = -1e9
     best_face_vec: np.ndarray | None = None
     best_face_score: float = 0.0
     best_face_crop: np.ndarray | None = None
     best_body_vec: np.ndarray | None = None
     best_body_crop: np.ndarray | None = None
-    best_body_area: float = 0.0
+    best_body_quality: float = -1.0
     emitted_at_wall: datetime = field(default_factory=lambda: datetime.now())
 
 
 class DoorTrackManager:
     """Tracks people across frames and emits directional IN/OUT events across D6 door line."""
+
+    DEAD_BAND = 0.008
+    CORRIDOR_PROJ_MIN = -0.20
+    CORRIDOR_PROJ_MAX = 1.20
+    CORRIDOR_MAX_DIST = 0.16
+    CROSS_PROJ_MIN = -0.15
+    CROSS_PROJ_MAX = 1.15
+    FAST_VANISH_MIN_DEPTH = 0.008
+    REARM_COOLDOWN_SEC = 1.0
 
     def __init__(self, door_config: dict[str, Any], reid: PersonRecognitionEngine) -> None:
         self.cfg = door_config
@@ -101,8 +117,8 @@ class DoorTrackManager:
     def update_config(self, door_config: dict[str, Any]) -> None:
         self.cfg = door_config
 
-    def _side_sign(self, foot_x: float, foot_y: float) -> tuple[int, float]:
-        cross, proj = _line_side_and_proj(
+    def _side_sign(self, foot_x: float, foot_y: float) -> tuple[int, float, float]:
+        sdist, proj = _line_dist_and_proj(
             foot_x,
             foot_y,
             float(self.cfg["line_x1"]),
@@ -111,15 +127,35 @@ class DoorTrackManager:
             float(self.cfg["line_y2"]),
         )
         # Dead-band around line to suppress pixel jitter
-        if abs(cross) < 0.0025:
-            return 0, proj
-        return (1 if cross > 0 else -1), proj
+        if abs(sdist) < self.DEAD_BAND:
+            return 0, sdist, proj
+        return (1 if sdist > 0 else -1), sdist, proj
+
+    def _in_corridor(self, sdist: float, proj: float) -> bool:
+        return (
+            self.CORRIDOR_PROJ_MIN <= proj <= self.CORRIDOR_PROJ_MAX
+            and abs(sdist) <= self.CORRIDOR_MAX_DIST
+        )
 
     def _direction_from_sides(self, start_side: int, end_side: int) -> str | None:
         if start_side == 0 or end_side == 0 or start_side == end_side:
             return None
         in_sign = 1 if self.cfg.get("in_side", "positive") == "positive" else -1
         return "in" if end_side == in_sign else "out"
+
+    def _rearm_track_after_emit(self, tr: _Track, frame_ts: float) -> None:
+        """Flip anchor to the destination side so immediate exit->re-entry or entry->exit re-triggers."""
+        tr.door_side = -tr.door_side
+        tr.door_side_hits = max(1, tr.opp_side_streak)
+        tr.door_anchor_dist = tr.opp_last_dist
+        tr.door_anchor_proj = tr.opp_last_proj
+        tr.opp_side_streak = 0
+        tr.opp_max_depth = 0.0
+        tr.pending_direction = ""
+        tr.last_emitted_ts = frame_ts
+        tr.best_face_vec = None
+        tr.best_face_score = 0.0
+        tr.best_face_crop = None
 
     def step(
         self,
@@ -143,7 +179,8 @@ class DoorTrackManager:
         pairs: list[tuple[float, int, int]] = []
 
         for tid in track_ids:
-            tb = self._tracks[tid].bbox
+            tr_cand = self._tracks[tid]
+            tb = tr_cand.bbox
             tcx = 0.5 * (tb[0] + tb[2])
             tcy = 0.5 * (tb[1] + tb[3])
             for di, db in enumerate(filtered):
@@ -153,7 +190,7 @@ class DoorTrackManager:
                 dcy = 0.5 * (db["y1"] + db["y2"])
                 dist = float(np.hypot(dcx - tcx, dcy - tcy))
                 if iou >= 0.18 or dist <= 0.12:
-                    score = iou + max(0.0, 0.25 - dist)
+                    score = iou + max(0.0, 0.25 - dist) - 0.05 * tr_cand.misses
                     pairs.append((score, tid, di))
 
         pairs.sort(key=lambda x: x[0], reverse=True)
@@ -180,7 +217,8 @@ class DoorTrackManager:
             det = filtered[di]
             foot_x = 0.5 * (det["x1"] + det["x2"])
             foot_y = det["y2"] - 0.04 * (det["y2"] - det["y1"])
-            side, _ = self._side_sign(foot_x, foot_y)
+            side, sdist, proj = self._side_sign(foot_x, foot_y)
+            in_corridor = side != 0 and self._in_corridor(sdist, proj)
             tid = self._next_id
             self._next_id += 1
             tr = _Track(
@@ -188,9 +226,10 @@ class DoorTrackManager:
                 bbox=(det["x1"], det["y1"], det["x2"], det["y2"]),
                 first_seen_ts=frame_ts,
                 last_seen_ts=frame_ts,
-                initial_side=side,
-                last_side=side,
-                same_side_streak=1 if side != 0 else 0,
+                door_side=side if in_corridor else 0,
+                door_side_hits=1 if in_corridor else 0,
+                door_anchor_dist=sdist if in_corridor else 0.0,
+                door_anchor_proj=proj if in_corridor else 0.5,
             )
             self._sample_track_features(tr, frame_bgr, det)
             self._tracks[tid] = tr
@@ -200,17 +239,31 @@ class DoorTrackManager:
             tr.misses += 1
 
         # Emit pending crossings after short grace window (0.8s) to capture cleanest frontal face,
-        # OR immediately if track vanishes cleanly after crossing.
+        # OR immediately if track vanishes cleanly after crossing (including 1-frame fast vanish on exit).
         for tid in list(self._tracks.keys()):
             tr = self._tracks[tid]
+            if (
+                not tr.pending_direction
+                and tr.misses >= 3
+                and tr.door_side != 0
+                and tr.door_side_hits >= 2
+                and tr.opp_side_streak >= 1
+                and tr.opp_max_depth >= self.FAST_VANISH_MIN_DEPTH
+            ):
+                direction = self._direction_from_sides(tr.door_side, -tr.door_side)
+                if direction:
+                    tr.pending_direction = direction
+                    tr.crossed_ts = tr.opp_first_ts
+                    tr.emitted_at_wall = tr.opp_first_dt
+
             ready_to_emit = False
-            if tr.pending_direction and not tr.emitted:
+            if tr.pending_direction:
                 if (frame_ts - tr.crossed_ts) >= 0.8 or tr.misses >= 3:
                     ready_to_emit = True
 
             if ready_to_emit:
-                tr.emitted = True
                 events_out.append(self._finalize_track_event(tr))
+                self._rearm_track_after_emit(tr, frame_ts)
 
             if tr.misses >= 10:
                 del self._tracks[tid]
@@ -221,62 +274,121 @@ class DoorTrackManager:
         """Flush any pending crossed tracks when stopping or finishing a backfill segment."""
         out: list[dict[str, Any]] = []
         for tr in list(self._tracks.values()):
-            if tr.pending_direction and not tr.emitted:
-                tr.emitted = True
+            if (
+                not tr.pending_direction
+                and tr.door_side != 0
+                and tr.door_side_hits >= 2
+                and tr.opp_side_streak >= 1
+                and tr.opp_max_depth >= self.FAST_VANISH_MIN_DEPTH
+            ):
+                direction = self._direction_from_sides(tr.door_side, -tr.door_side)
+                if direction:
+                    tr.pending_direction = direction
+                    tr.crossed_ts = tr.opp_first_ts
+                    tr.emitted_at_wall = tr.opp_first_dt
+            if tr.pending_direction:
                 out.append(self._finalize_track_event(tr))
         self._tracks.clear()
         return out
 
     def _sample_track_features(self, tr: _Track, frame_bgr: np.ndarray, det: dict[str, float]) -> None:
-        # Only run heavy Face + Re-ID extraction near the doorway ROI or every 2nd hit after initial capture
+        # Only run heavy Face + Re-ID extraction near the doorway ROI (avoids clipped bottom-edge closeups)
         cx = 0.5 * (det["x1"] + det["x2"])
         cy = 0.5 * (det["y1"] + det["y2"])
-        in_door_zone = 0.25 <= cx <= 0.78 and 0.15 <= cy <= 0.85
+        in_door_zone = 0.28 <= cx <= 0.76 and 0.16 <= cy <= 0.80
         if not in_door_zone:
             return
         if tr.hits > 3 and (tr.hits % 2 != 0) and tr.best_face_score >= 0.72:
             return
 
         feat = self.reid.extract_from_person_box(frame_bgr, det)
-        area = (det["x2"] - det["x1"]) * (det["y2"] - det["y1"])
+        bw = det["x2"] - det["x1"]
+        bh = det["y2"] - det["y1"]
+        area = bw * bh
+        clipped = det["y2"] >= 0.96 or det["y1"] <= 0.03 or det["x1"] <= 0.03 or det["x2"] >= 0.97
+        body_q = (
+            min(area, 0.09)
+            * (0.35 if clipped else 1.0)
+            * (1.2 if (0.22 <= bh <= 0.68 and not clipped) else 0.75)
+        )
         if feat["face_vec"] is not None and feat["face_score"] > tr.best_face_score:
             tr.best_face_vec = feat["face_vec"]
             tr.best_face_score = float(feat["face_score"])
             tr.best_face_crop = feat["face_crop"]
-        if feat["body_vec"] is not None and (tr.best_body_vec is None or area >= tr.best_body_area * 0.9):
+        if feat["body_vec"] is not None and (
+            tr.best_body_vec is None or body_q >= tr.best_body_quality * 0.95
+        ):
             tr.best_body_vec = feat["body_vec"]
             tr.best_body_crop = feat["body_crop"]
-            tr.best_body_area = area
+            tr.best_body_quality = body_q
 
     def _check_crossing(self, tr: _Track, frame_ts: float, frame_dt: datetime) -> None:
-        if tr.emitted or tr.hits < 2:
+        if tr.pending_direction or tr.hits < 2:
             return
         bx1, by1, bx2, by2 = tr.bbox
         foot_x = 0.5 * (bx1 + bx2)
         foot_y = by2 - 0.04 * (by2 - by1)
-        side, proj = self._side_sign(foot_x, foot_y)
+        side, sdist, proj = self._side_sign(foot_x, foot_y)
         if side == 0:
             return
-        if tr.initial_side == 0:
-            tr.initial_side = side
-            tr.last_side = side
-            tr.same_side_streak = 1
+
+        in_corridor = self._in_corridor(sdist, proj)
+        if tr.door_side == 0:
+            if in_corridor:
+                tr.door_side = side
+                tr.door_side_hits = 1
+                tr.door_anchor_dist = sdist
+                tr.door_anchor_proj = proj
             return
 
-        if side == tr.last_side:
-            tr.same_side_streak += 1
-        else:
-            tr.last_side = side
-            tr.same_side_streak = 1
+        if side == tr.door_side:
+            if in_corridor:
+                tr.door_side_hits += 1
+                tr.door_anchor_dist = sdist
+                tr.door_anchor_proj = proj
+                tr.opp_side_streak = 0
+                tr.opp_max_depth = 0.0
+            elif proj < -0.60 or proj > 1.60 or abs(sdist) > 0.25:
+                tr.door_side = 0
+                tr.door_side_hits = 0
+                tr.opp_side_streak = 0
+                tr.opp_max_depth = 0.0
+            return
 
-        # Require crossing inside horizontal door span (-0.30..1.35) & 2 stable frames on target side
-        if not tr.pending_direction and side != tr.initial_side and tr.same_side_streak >= 2:
-            if -0.30 <= proj <= 1.35:
-                direction = self._direction_from_sides(tr.initial_side, side)
-                if direction:
-                    tr.pending_direction = direction
-                    tr.crossed_ts = frame_ts
-                    tr.emitted_at_wall = frame_dt
+        # Foot is now on the opposite side of tr.door_side
+        if (frame_ts - tr.last_emitted_ts) < self.REARM_COOLDOWN_SEC:
+            return
+
+        denom = abs(tr.door_anchor_dist) + abs(sdist)
+        t_cross = (
+            (abs(tr.door_anchor_dist) * proj + abs(sdist) * tr.door_anchor_proj) / denom
+            if denom > 1e-6
+            else proj
+        )
+        if not (self.CROSS_PROJ_MIN <= t_cross <= self.CROSS_PROJ_MAX and abs(sdist) <= self.CORRIDOR_MAX_DIST):
+            if proj < -0.60 or proj > 1.60:
+                tr.door_side = 0
+                tr.door_side_hits = 0
+                tr.opp_side_streak = 0
+                tr.opp_max_depth = 0.0
+            return
+
+        if tr.opp_side_streak == 0:
+            tr.opp_first_ts = frame_ts
+            tr.opp_first_dt = frame_dt
+            tr.opp_max_depth = abs(sdist)
+        else:
+            tr.opp_max_depth = max(tr.opp_max_depth, abs(sdist))
+        tr.opp_side_streak += 1
+        tr.opp_last_dist = sdist
+        tr.opp_last_proj = proj
+
+        if tr.opp_side_streak >= 2:
+            direction = self._direction_from_sides(tr.door_side, side)
+            if direction:
+                tr.pending_direction = direction
+                tr.crossed_ts = tr.opp_first_ts
+                tr.emitted_at_wall = tr.opp_first_dt
 
     def _finalize_track_event(self, tr: _Track) -> dict[str, Any]:
         return {
