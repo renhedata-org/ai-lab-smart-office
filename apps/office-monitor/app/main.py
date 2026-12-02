@@ -27,6 +27,7 @@ from .config import get_settings
 from .db import Database
 from .nvr import NVRClient
 from .summarizer import DailySummarizer
+from .video import LiveStreamHub, PlaybackStreamManager
 from .vision import PeopleDetector
 from .workers import MonitorOrchestrator
 
@@ -102,6 +103,8 @@ async def lifespan(app: FastAPI):
     )
     summarizer = DailySummarizer(settings)
     orchestrator = MonitorOrchestrator(settings, db, nvr, detector, asr, summarizer)
+    video_hub = LiveStreamHub(nvr)
+    playback_mgr = PlaybackStreamManager(nvr, settings)
 
     app.state.settings = settings
     app.state.db = db
@@ -110,6 +113,8 @@ async def lifespan(app: FastAPI):
     app.state.asr = asr
     app.state.summarizer = summarizer
     app.state.orchestrator = orchestrator
+    app.state.video_hub = video_hub
+    app.state.playback_mgr = playback_mgr
 
     loop = asyncio.get_running_loop()
     orchestrator.start(loop)
@@ -118,6 +123,8 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         logger.info("Stopping Smart Office AI Hub...")
+        await video_hub.close_all()
+        await playback_mgr.close_all()
         orchestrator.stop()
         db.close()
 
@@ -340,6 +347,162 @@ def channel_snapshot(
         )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"获取通道 D{channel_id} 画面失败: {exc}")
+
+
+def _validate_channel_id(channel_id: int, settings) -> None:
+    if channel_id not in settings.channel_ids:
+        raise HTTPException(status_code=404, detail=f"Channel D{channel_id} not found")
+
+
+def _parse_local_datetime(start: str, settings) -> datetime:
+    cleaned = start.strip()
+    try:
+        dt = datetime.fromisoformat(cleaned)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"无效的开始时间格式: {start}") from exc
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=settings.tz)
+    return dt.astimezone(settings.tz)
+
+
+@app.get("/api/channels/{channel_id}/live.mp4")
+async def channel_live_video(
+    channel_id: int,
+    request: Request,
+    quality: str = Query(default="grid"),
+    audio: int = Query(default=0),
+    _: str = Depends(require_auth),
+) -> StreamingResponse:
+    settings = request.app.state.settings
+    _validate_channel_id(channel_id, settings)
+    video_hub: LiveStreamHub = request.app.state.video_hub
+    stream_iter = video_hub.stream(
+        channel_id,
+        quality="hd" if quality == "hd" else "grid",
+        with_audio=bool(audio),
+    )
+    return StreamingResponse(
+        stream_iter,
+        media_type="video/mp4",
+        headers={
+            "Cache-Control": "no-store, no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/channels/{channel_id}/nvr-recordings")
+async def channel_nvr_recordings(
+    channel_id: int,
+    request: Request,
+    date: str | None = Query(default=None),
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    settings = request.app.state.settings
+    _validate_channel_id(channel_id, settings)
+    target_date = date or _today_str()
+    try:
+        day_start = datetime.strptime(target_date, "%Y-%m-%d").replace(tzinfo=settings.tz)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="无效日期格式") from exc
+
+    playback_mgr: PlaybackStreamManager = request.app.state.playback_mgr
+    db: Database = request.app.state.db
+
+    try:
+        seg_info = await playback_mgr.get_day_segments(channel_id, target_date)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"查询 NVR 录像失败: {exc}") from exc
+
+    transcripts = db.list_transcripts_chronological(target_date, channel_id=channel_id)
+    markers: list[dict[str, Any]] = []
+    for tx in transcripts:
+        try:
+            st = datetime.fromisoformat(tx["start_time"]).astimezone(settings.tz)
+            start_sec = max(0, min(86399, int((st - day_start).total_seconds())))
+        except Exception:
+            continue
+        markers.append(
+            {
+                "id": tx["id"],
+                "start_time": tx["start_time"],
+                "start_sec": start_sec,
+                "duration_sec": float(tx.get("duration_sec") or 0.0),
+                "text": tx["text"],
+            }
+        )
+
+    return {
+        "channel_id": channel_id,
+        "date": target_date,
+        "is_today": seg_info["is_today"],
+        "now_sec": seg_info["now_sec"],
+        "segments": seg_info["segments"],
+        "transcript_markers": markers,
+    }
+
+
+@app.get("/api/channels/{channel_id}/playback.mp4")
+async def channel_playback_video(
+    channel_id: int,
+    request: Request,
+    start: str = Query(...),
+    duration: int = Query(default=600, ge=10, le=3600),
+    quality: str = Query(default="sd"),
+    audio: int = Query(default=1),
+    _: str = Depends(require_auth),
+) -> StreamingResponse:
+    settings = request.app.state.settings
+    _validate_channel_id(channel_id, settings)
+    start_dt = _parse_local_datetime(start, settings)
+    playback_mgr: PlaybackStreamManager = request.app.state.playback_mgr
+    stream_iter = playback_mgr.stream_playback(
+        channel_id,
+        start_dt,
+        duration_sec=duration,
+        quality="hd" if quality == "hd" else "sd",
+        with_audio=bool(audio),
+    )
+    return StreamingResponse(
+        stream_iter,
+        media_type="video/mp4",
+        headers={
+            "Cache-Control": "no-store, no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.get("/api/channels/{channel_id}/playback/clip.mp4")
+async def channel_playback_clip(
+    channel_id: int,
+    request: Request,
+    start: str = Query(...),
+    duration: int = Query(default=30, ge=5, le=180),
+    quality: str = Query(default="sd"),
+    _: str = Depends(require_auth),
+) -> StreamingResponse:
+    settings = request.app.state.settings
+    _validate_channel_id(channel_id, settings)
+    start_dt = _parse_local_datetime(start, settings)
+    filename = f"D{channel_id}_{start_dt.strftime('%Y%m%d_%H%M%S')}_{duration}s.mp4"
+    playback_mgr: PlaybackStreamManager = request.app.state.playback_mgr
+    stream_iter = playback_mgr.stream_playback(
+        channel_id,
+        start_dt,
+        duration_sec=duration,
+        quality="hd" if quality == "hd" else "sd",
+        with_audio=True,
+    )
+    return StreamingResponse(
+        stream_iter,
+        media_type="video/mp4",
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Cache-Control": "no-store, no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.get("/api/transcripts")

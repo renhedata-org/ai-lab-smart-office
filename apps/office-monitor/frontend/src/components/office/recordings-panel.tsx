@@ -1,4 +1,4 @@
-import { AudioLines, History, Sparkles } from "lucide-react";
+import { AudioLines, History, Sparkles, Video } from "lucide-react";
 import { useEffect, useState } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button/base";
@@ -37,6 +37,7 @@ interface RecordingsPanelProps {
   recordings: RecordingItem[];
   jobs: BackfillJob[];
   onReload: () => Promise<void>;
+  onJumpToVideo?: (channelId: number, isoTime: string) => void;
   onToast: (title: string, status?: "info" | "success" | "error") => void;
 }
 
@@ -54,6 +55,7 @@ export function RecordingsPanel({
   recordings,
   jobs,
   onReload,
+  onJumpToVideo,
   onToast,
 }: RecordingsPanelProps) {
   const [startDt, setStartDt] = useState(() => {
@@ -325,6 +327,18 @@ export function RecordingsPanel({
                       durationHint={rec.duration_sec}
                       className="flex-1"
                     />
+                    {onJumpToVideo && (
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => onJumpToVideo(rec.channel_id, rec.start_time)}
+                        className="shrink-0"
+                      >
+                        <Video className="size-3.5" />
+                        回看画面
+                      </Button>
+                    )}
                     <StatefulButton
                       variant="secondary"
                       size="sm"

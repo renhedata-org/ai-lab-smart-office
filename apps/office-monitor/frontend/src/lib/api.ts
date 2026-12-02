@@ -112,6 +112,39 @@ export interface SystemHealth {
   asr_loaded: boolean;
 }
 
+export interface NvrSegmentItem {
+  start_time: string;
+  end_time: string;
+  start_sec: number;
+  end_sec: number;
+  duration_sec: number;
+  size_bytes: number;
+}
+
+export interface TranscriptMarkerItem {
+  id: number;
+  start_time: string;
+  start_sec: number;
+  duration_sec: number;
+  text: string;
+}
+
+export interface NvrRecordingsResponse {
+  channel_id: number;
+  date: string;
+  is_today: boolean;
+  now_sec: number;
+  segments: NvrSegmentItem[];
+  transcript_markers: TranscriptMarkerItem[];
+}
+
+export interface PlaybackJumpTarget {
+  channelId: number;
+  date: string;
+  sec: number;
+  nonce: number;
+}
+
 export interface DashboardData {
   date: string;
   today: string;
@@ -180,6 +213,36 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function formatSecOfDay(sec: number): string {
+  const clamped = Math.max(0, Math.min(86399, Math.floor(sec)));
+  const h = Math.floor(clamped / 3600);
+  const m = Math.floor((clamped % 3600) / 60);
+  const s = clamped % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
+export function parseIsoToDateAndSec(iso?: string): { date: string; sec: number } | null {
+  if (!iso) return null;
+  const m = String(iso).match(/^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})/);
+  if (!m) return null;
+  const sec = Number(m[2]) * 3600 + Number(m[3]) * 60 + Number(m[4]);
+  return { date: m[1], sec };
+}
+
+export function buildLocalIso(dateStr: string, sec: number): string {
+  return `${dateStr}T${formatSecOfDay(sec)}`;
+}
+
+export function parseHhmmssToSec(text: string): number | null {
+  const m = text.trim().match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return null;
+  const h = Number(m[1]);
+  const min = Number(m[2]);
+  const s = Number(m[3] || "0");
+  if (h > 23 || min > 59 || s > 59) return null;
+  return h * 3600 + min * 60 + s;
 }
 
 export const api = {
@@ -252,5 +315,9 @@ export const api = {
         method: "POST",
         body: JSON.stringify(payload),
       },
+    ),
+  nvrRecordings: (channelId: number, date?: string) =>
+    requestJson<NvrRecordingsResponse>(
+      `/api/channels/${channelId}/nvr-recordings${date ? `?date=${encodeURIComponent(date)}` : ""}`,
     ),
 };

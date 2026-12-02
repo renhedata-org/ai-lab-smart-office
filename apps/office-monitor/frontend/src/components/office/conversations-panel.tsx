@@ -1,4 +1,4 @@
-import { Search, Sparkles } from "lucide-react";
+import { Search, Sparkles, Video } from "lucide-react";
 import { useState } from "react";
 import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shimmer";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
@@ -35,6 +35,7 @@ interface ConversationsPanelProps {
   summary: SummaryItem | null;
   transcripts: TranscriptItem[];
   onSummaryUpdated: (summary: SummaryItem) => void;
+  onJumpToVideo?: (channelId: number, isoTime: string) => void;
   onToast: (title: string, status?: "info" | "success" | "error") => void;
 }
 
@@ -44,6 +45,7 @@ export function ConversationsPanel({
   summary,
   transcripts,
   onSummaryUpdated,
+  onJumpToVideo,
   onToast,
 }: ConversationsPanelProps) {
   const [scopeChannel, setScopeChannel] = useState("all");
@@ -309,9 +311,23 @@ export function ConversationsPanel({
                             : "实时拾音"}
                       </AnimatedBadge>
                     </div>
-                    <span className="text-muted-foreground">
-                      {formatTimeShort(item.start_time)} · {Number(item.duration_sec || 0).toFixed(1)}s
-                    </span>
+                    <div className="flex items-center gap-2 text-muted-foreground">
+                      <span>
+                        {formatTimeShort(item.start_time)} · {Number(item.duration_sec || 0).toFixed(1)}s
+                      </span>
+                      {onJumpToVideo && (
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          onClick={() => onJumpToVideo(item.channel_id, item.start_time)}
+                          className="h-6 rounded-md px-1.5 text-[11px] text-primary hover:bg-primary/10"
+                        >
+                          <Video className="size-3" />
+                          回看监控
+                        </Button>
+                      )}
+                    </div>
                   </div>
 
                   <p className="text-sm leading-relaxed text-foreground">{item.text}</p>

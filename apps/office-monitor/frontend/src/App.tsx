@@ -3,6 +3,7 @@ import {
   AudioLines,
   Bot,
   Camera,
+  History,
   LogOut,
   MessageSquareText,
   Moon,
@@ -24,6 +25,7 @@ import { AssistantPanel } from "@/components/office/assistant-panel";
 import { ConversationsPanel } from "@/components/office/conversations-panel";
 import { LoginScreen } from "@/components/office/login-screen";
 import { OverviewPanel } from "@/components/office/overview-panel";
+import { PlaybackPanel } from "@/components/office/playback-panel";
 import { RecordingsPanel } from "@/components/office/recordings-panel";
 import { WorkspaceShell } from "@/components/workspace/workspace-shell";
 import {
@@ -36,21 +38,30 @@ import {
 } from "@/components/workspace/workspace-tab-bar";
 import {
   api,
+  parseIsoToDateAndSec,
   UnauthorizedError,
   type BackfillJob,
   type DashboardData,
+  type PlaybackJumpTarget,
   type RecordingItem,
   type SummaryItem,
   type TranscriptItem,
 } from "@/lib/api";
 
-type SectionId = "overview" | "conversations" | "recordings" | "assistant";
+type SectionId = "overview" | "playback" | "conversations" | "recordings" | "assistant";
 
 const TABS: WorkspaceTab[] = [
   {
     id: "overview",
     title: "实时人数与画面",
     icon: <Camera className="size-3.5" />,
+    pinned: true,
+    closable: false,
+  },
+  {
+    id: "playback",
+    title: "视频回放",
+    icon: <History className="size-3.5" />,
     pinned: true,
     closable: false,
   },
@@ -86,6 +97,7 @@ export default function App() {
   const [sseOnline, setSseOnline] = useState(false);
   const [refreshBtnState, setRefreshBtnState] = useState<ButtonState>("idle");
   const [isDark, setIsDark] = useState(true);
+  const [playbackJump, setPlaybackJump] = useState<PlaybackJumpTarget | null>(null);
 
   const { toasts, showToast, dismissToast } = useAnimatedToastStack({
     defaultDuration: 3200,
@@ -238,6 +250,30 @@ export default function App() {
     setAuthState("unauth");
   };
 
+  const handleJumpToVideo = useCallback(
+    (channelId: number, isoTime?: string) => {
+      const parsed = parseIsoToDateAndSec(isoTime);
+      const fallbackDate = selectedDate || dashboard?.date || dashboard?.today || "";
+      if (parsed) {
+        setPlaybackJump({
+          channelId,
+          date: parsed.date,
+          sec: Math.max(0, parsed.sec - 5),
+          nonce: Date.now(),
+        });
+      } else {
+        setPlaybackJump({
+          channelId,
+          date: fallbackDate,
+          sec: -1,
+          nonce: Date.now(),
+        });
+      }
+      setActiveSection("playback");
+    },
+    [selectedDate, dashboard?.date, dashboard?.today],
+  );
+
   if (authState === "checking") {
     return (
       <div className="flex min-h-screen items-center justify-center bg-bg">
@@ -267,6 +303,11 @@ export default function App() {
           label: "实时人数与画面",
           icon: <Camera />,
           badge: dashboard ? `${dashboard.current_total}人` : undefined,
+        },
+        {
+          id: "playback",
+          label: "视频回放",
+          icon: <History />,
         },
         {
           id: "conversations",
@@ -413,6 +454,14 @@ export default function App() {
             dashboard={dashboard}
             snapshotNonce={snapshotNonce}
             onReload={() => fetchDashboard()}
+            onJumpToPlayback={(channelId) => handleJumpToVideo(channelId)}
+            onToast={notify}
+          />
+        ) : activeSection === "playback" ? (
+          <PlaybackPanel
+            date={dashboard.date}
+            channels={dashboard.channels}
+            jumpTarget={playbackJump}
             onToast={notify}
           />
         ) : activeSection === "conversations" ? (
@@ -424,6 +473,7 @@ export default function App() {
             onSummaryUpdated={(s) =>
               setDashboard((prev) => (prev ? { ...prev, latest_summary: s } : prev))
             }
+            onJumpToVideo={(channelId, iso) => handleJumpToVideo(channelId, iso)}
             onToast={notify}
           />
         ) : activeSection === "recordings" ? (
@@ -433,6 +483,7 @@ export default function App() {
             recordings={dashboard.recordings}
             jobs={dashboard.backfill_jobs}
             onReload={() => fetchDashboard()}
+            onJumpToVideo={(channelId, iso) => handleJumpToVideo(channelId, iso)}
             onToast={notify}
           />
         ) : (

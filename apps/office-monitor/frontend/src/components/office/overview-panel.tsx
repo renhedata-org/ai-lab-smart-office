@@ -1,4 +1,4 @@
-import { Expand, RefreshCw, Save, Users, Volume2 } from "lucide-react";
+import { Camera, Expand, History, Radio, Save, Users, Volume2 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { LineChart, type LineChartSeries } from "@/components/charts/line-chart";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
@@ -18,6 +18,9 @@ import {
 } from "@/components/motion/center-morph-modal";
 import { Input } from "@/components/motion/input";
 import { Switch } from "@/components/motion/switch";
+import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
+import { ChannelVideoStudio } from "@/components/office/channel-video-studio";
+import { Fmp4VideoPlayer } from "@/components/office/fmp4-video-player";
 import {
   api,
   formatTimeShort,
@@ -30,6 +33,7 @@ interface OverviewPanelProps {
   dashboard: DashboardData;
   snapshotNonce: number;
   onReload: () => Promise<void>;
+  onJumpToPlayback: (channelId: number) => void;
   onToast: (title: string, status?: "info" | "success" | "error") => void;
 }
 
@@ -80,14 +84,18 @@ function ChannelCard({
   channel,
   snapshotNonce,
   showBoxes,
+  useLiveVideo,
   onOpenModal,
+  onJumpToPlayback,
   onReload,
   onToast,
 }: {
   channel: ChannelItem;
   snapshotNonce: number;
   showBoxes: boolean;
+  useLiveVideo: boolean;
   onOpenModal: (ch: ChannelItem) => void;
+  onJumpToPlayback: (channelId: number) => void;
   onReload: () => Promise<void>;
   onToast: (title: string, status?: "info" | "success" | "error") => void;
 }) {
@@ -147,16 +155,30 @@ function ChannelCard({
         }}
         className="group relative aspect-video w-full cursor-pointer overflow-hidden bg-black/80"
       >
-        <img
-          src={`/api/channels/${channel.channel_id}/snapshot.jpg?t=${snapshotNonce}`}
-          alt={channel.name}
-          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
-          loading="lazy"
-        />
+        {useLiveVideo ? (
+          <Fmp4VideoPlayer
+            src={`/api/channels/${channel.channel_id}/live.mp4?quality=grid&audio=0`}
+            mode="live"
+            hasAudio={false}
+            muted
+            poster={`/api/channels/${channel.channel_id}/snapshot.jpg?t=${snapshotNonce}`}
+            className="h-full w-full"
+            videoClassName="object-cover"
+          />
+        ) : (
+          <img
+            src={`/api/channels/${channel.channel_id}/snapshot.jpg?t=${snapshotNonce}`}
+            alt={channel.name}
+            className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+            loading="lazy"
+          />
+        )}
         <BoxesSvg boxes={channel.boxes} visible={showBoxes} />
         <div className="absolute top-2 left-2 flex items-center gap-1.5">
-          <span className="rounded-md bg-black/75 px-2 py-0.5 text-xs font-semibold text-white">
+          <span className="flex items-center gap-1 rounded-md bg-black/75 px-2 py-0.5 text-xs font-semibold text-white">
+            {useLiveVideo && <span className="size-1.5 animate-pulse rounded-full bg-emerald-400" />}
             D{channel.channel_id}
+            {useLiveVideo ? " LIVE" : ""}
           </span>
         </div>
         <div className="absolute top-2 right-2 flex items-center gap-1.5">
@@ -217,6 +239,16 @@ function ChannelCard({
             />
             <span>拾音录音</span>
           </label>
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => onJumpToPlayback(channel.channel_id)}
+            className="h-6 rounded-md px-2 text-[11px]"
+          >
+            <History className="size-3" />
+            回溯
+          </Button>
           <AnimatedBadge status={audioBadge.status} size="sm">
             {audioBadge.label}
           </AnimatedBadge>
@@ -234,9 +266,11 @@ export function OverviewPanel({
   dashboard,
   snapshotNonce,
   onReload,
+  onJumpToPlayback,
   onToast,
 }: OverviewPanelProps) {
   const [showBoxes, setShowBoxes] = useState(true);
+  const [viewMode, setViewMode] = useState<"video" | "snapshot">("video");
   const [modalChannel, setModalChannel] = useState<ChannelItem | null>(null);
   const [modalLiveTick, setModalLiveTick] = useState(0);
 
@@ -363,11 +397,30 @@ export function OverviewPanel({
 
       {/* 8 Channels Grid */}
       <section className="space-y-3">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="text-base font-semibold">8 路监控通道状态与区域配置</h2>
-          <span className="text-xs text-muted-foreground">
-            点击画面可放大；关闭重复视角镜头的「计入人数」可避免重复统计
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold">8 路监控通道状态与实时画面</h2>
+            <span className="text-xs text-muted-foreground">
+              点击画面可打开高清实时流或历史回溯；关闭重复视角镜头的「计入人数」可避免重复统计
+            </span>
+          </div>
+
+          <Tabs
+            value={viewMode}
+            onValueChange={(v) => setViewMode(v === "snapshot" ? "snapshot" : "video")}
+            variant="segment"
+          >
+            <TabsList className="h-8">
+              <TabsTrigger value="video" className="text-xs">
+                <Radio className="size-3.5" />
+                实时视频
+              </TabsTrigger>
+              <TabsTrigger value="snapshot" className="text-xs">
+                <Camera className="size-3.5" />
+                定时抓图
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
         </div>
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {dashboard.channels.map((ch) => (
@@ -376,10 +429,12 @@ export function OverviewPanel({
               channel={ch}
               snapshotNonce={snapshotNonce}
               showBoxes={showBoxes}
+              useLiveVideo={viewMode === "video" && activeModalChannel === null}
               onOpenModal={(item) => {
                 setModalChannel(item);
                 setModalLiveTick(Date.now());
               }}
+              onJumpToPlayback={onJumpToPlayback}
               onReload={onReload}
               onToast={onToast}
             />
@@ -387,14 +442,14 @@ export function OverviewPanel({
         </div>
       </section>
 
-      {/* Enlarged Snapshot Modal */}
+      {/* Enlarged Live / Historical Playback Modal */}
       <CenterMorphModal
         open={activeModalChannel !== null}
         onOpenChange={(open) => {
           if (!open) setModalChannel(null);
         }}
       >
-        <CenterMorphModalContent ariaLabel="通道高清实时画面" className="max-w-4xl">
+        <CenterMorphModalContent ariaLabel="通道视频直播与历史回溯" className="max-w-5xl">
           {activeModalChannel && (
             <div className="space-y-3 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2 pr-10">
@@ -403,29 +458,18 @@ export function OverviewPanel({
                     D{activeModalChannel.channel_id} · {activeModalChannel.name} ({activeModalChannel.zone})
                   </h3>
                   <p className="text-xs text-muted-foreground">
-                    当前识别 {activeModalChannel.count} 人 · 耗时 {activeModalChannel.inference_ms || 0} ms
+                    当前识别 {activeModalChannel.count} 人 · 检测耗时 {activeModalChannel.inference_ms || 0} ms
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setModalLiveTick(Date.now())}
-                  >
-                    <RefreshCw className="size-3.5" />
-                    刷新高清图
-                  </Button>
-                </div>
               </div>
-              <div className="relative aspect-video w-full overflow-hidden rounded-xl bg-black">
-                <img
-                  src={`/api/channels/${activeModalChannel.channel_id}/snapshot.jpg?live=1&t=${modalLiveTick}`}
-                  alt={activeModalChannel.name}
-                  className="h-full w-full object-contain"
-                />
-                <BoxesSvg boxes={activeModalChannel.boxes} visible={showBoxes} />
-              </div>
+              <ChannelVideoStudio
+                channel={activeModalChannel}
+                defaultDate={dashboard.date}
+                initialMode="live"
+                showBoxes={showBoxes}
+                posterUrl={`/api/channels/${activeModalChannel.channel_id}/snapshot.jpg?live=1&t=${modalLiveTick}`}
+                onToast={onToast}
+              />
             </div>
           )}
         </CenterMorphModalContent>

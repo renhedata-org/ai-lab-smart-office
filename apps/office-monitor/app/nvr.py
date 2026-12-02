@@ -66,6 +66,23 @@ class NVRClient:
             f"{self.settings.nvr_rtsp_port}/Streaming/Channels/{channel_id}0{stream_idx}"
         )
 
+    def build_playback_rtsp_url(
+        self,
+        channel_id: int,
+        start_local: datetime,
+        end_local: datetime,
+    ) -> str:
+        """Build authenticated Hikvision NVR historical RTSP playback URL for main track {ch}01."""
+        enc_user = urllib.parse.quote(self.settings.nvr_user, safe="")
+        enc_pass = urllib.parse.quote(self.settings.nvr_pass, safe="")
+        start_tag = start_local.astimezone(self.settings.tz).strftime("%Y%m%dT%H%M%SZ")
+        end_tag = end_local.astimezone(self.settings.tz).strftime("%Y%m%dT%H%M%SZ")
+        return (
+            f"rtsp://{enc_user}:{enc_pass}@{self.settings.nvr_host}:"
+            f"{self.settings.nvr_rtsp_port}/Streaming/tracks/{channel_id}01"
+            f"?starttime={start_tag}&endtime={end_tag}"
+        )
+
     def inject_rtsp_auth(self, uri: str) -> str:
         """Insert NVR username and URL-encoded password into a playback RTSP URI."""
         parsed = urllib.parse.urlsplit(uri)
