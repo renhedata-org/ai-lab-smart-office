@@ -170,9 +170,9 @@ export function RecordingsPanel({
       : recordings.filter((r) => String(r.channel_id) === filterCh));
 
   return (
-    <div className="grid grid-cols-1 gap-6 p-4 md:p-6 xl:grid-cols-[0.95fr_1.05fr]">
+    <div className="grid grid-cols-1 gap-6 p-4 md:p-6 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
       {/* Left: NVR Backfill & Jobs */}
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <div>
             <CardTitle>回溯 NVR 历史录像并保存录音</CardTitle>
@@ -285,7 +285,7 @@ export function RecordingsPanel({
       </Card>
 
       {/* Right: Saved Continuous Audio Recordings */}
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <div>
             <CardTitle>办公室连续录音库（MP3）</CardTitle>
@@ -371,13 +371,13 @@ export function RecordingsPanel({
                     </p>
                   )}
 
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <div className="flex flex-wrap items-center gap-2">
                     <AudioClipPlayer
                       src={rec.stream_url}
                       downloadHref={rec.download_url}
                       label={`D${rec.channel_id}`}
                       durationHint={rec.duration_sec}
-                      className="flex-1"
+                      className="min-w-[200px] flex-1"
                     />
                     {onJumpToVideo && (
                       <Button

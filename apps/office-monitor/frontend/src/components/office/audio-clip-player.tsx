@@ -62,7 +62,7 @@ export function AudioClipPlayer({
   return (
     <div
       className={cn(
-        "flex items-center gap-2 rounded-xl border border-border bg-muted/40 px-2.5 py-1.5",
+        "flex min-w-0 items-center gap-2 rounded-xl border border-border bg-muted/40 px-2.5 py-1.5",
         className,
       )}
     >

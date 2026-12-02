@@ -204,9 +204,9 @@ export function ConversationsPanel({
   const overview = summary?.topics?.overview ?? "";
 
   return (
-    <div className="grid grid-cols-1 gap-6 p-4 md:p-6 xl:grid-cols-[1.05fr_1fr]">
+    <div className="grid grid-cols-1 gap-6 p-4 md:p-6 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
       {/* Left: AI Summary */}
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <div>
             <CardTitle>AI 今日总结：今天聊了些什么</CardTitle>
@@ -329,7 +329,7 @@ export function ConversationsPanel({
       </Card>
 
       {/* Right: Transcripts + Inline Audio Clip Playback */}
-      <Card>
+      <Card className="min-w-0">
         <CardHeader>
           <div>
             <CardTitle>对话原文与录音切片</CardTitle>
