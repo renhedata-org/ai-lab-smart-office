@@ -15,6 +15,7 @@ from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 import cv2
+import httpx
 import numpy as np
 
 from .config import Settings
@@ -127,7 +128,7 @@ class DoorTrackManager:
         *,
         frame_ts: float,
         frame_dt: datetime,
-        min_body_height: float = 0.14,
+        min_body_height: float = 0.12,
     ) -> list[dict[str, Any]]:
         """Update tracker with current frame detections and return finalized crossing payloads."""
         # Filter tiny distant boxes inside D6 lobby (only keep realistic foreground/doorway persons)
@@ -323,6 +324,7 @@ class EntranceMonitorWorker:
         self.events = events_bus
 
         self._stop_event = threading.Event()
+        self._backfill_stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._backfill_thread: threading.Thread | None = None
         self._cfg_lock = threading.Lock()
@@ -342,6 +344,7 @@ class EntranceMonitorWorker:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._backfill_stop.set()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=5)
         if self._backfill_thread and self._backfill_thread.is_alive():
@@ -523,6 +526,7 @@ class EntranceMonitorWorker:
         if self._backfill_thread and self._backfill_thread.is_alive():
             raise RuntimeError("门禁历史回溯任务正在运行，请稍候完成")
 
+        self._backfill_stop.clear()
         self._backfill_status = {"running": True, "text": "正在检索 D6 NVR 录像...", "events_added": 0}
         self._backfill_thread = threading.Thread(
             target=self._run_door_backfill,
@@ -531,6 +535,15 @@ class EntranceMonitorWorker:
             daemon=True,
         )
         self._backfill_thread.start()
+        return dict(self._backfill_status)
+
+    def stop_door_backfill(self) -> dict[str, Any]:
+        self._backfill_stop.set()
+        if self._backfill_thread and self._backfill_thread.is_alive():
+            self._backfill_status = {
+                **self._backfill_status,
+                "text": "正在停止 D6 历史回溯...",
+            }
         return dict(self._backfill_status)
 
     def _run_door_backfill(self, date_str: str, start_hhmm: str, end_hhmm: str) -> None:
@@ -555,7 +568,7 @@ class EntranceMonitorWorker:
 
             total_added = 0
             for idx, seg in enumerate(segs, 1):
-                if self._stop_event.is_set():
+                if self._stop_event.is_set() or self._backfill_stop.is_set():
                     break
                 seg_start = parse_nvr_timestamp(seg["start_time_nvr"], self.settings.tz)
                 seg_end = parse_nvr_timestamp(seg["end_time_nvr"], self.settings.tz)
@@ -568,18 +581,27 @@ class EntranceMonitorWorker:
                 dur_sec = max(5, int((clip_end - clip_start).total_seconds()))
                 self._backfill_status = {
                     "running": True,
-                    "text": f"正在高速回溯分段 {idx}/{len(segs)} ({clip_start.strftime('%H:%M')}–{clip_end.strftime('%H:%M')})",
+                    "text": f"正在准备分段 {idx}/{len(segs)} ({clip_start.strftime('%H:%M')}–{clip_end.strftime('%H:%M')})",
                     "events_added": total_added,
                 }
 
-                # Prefer fast HTTP ISAPI /download piped into FFmpeg (~50x faster than 1x RTSP)
                 total_added += self._process_backfill_segment(
-                    seg["playback_uri"], ch_id, clip_start, clip_end, skip_sec, dur_sec, cfg
+                    seg["playback_uri"],
+                    ch_id,
+                    clip_start,
+                    clip_end,
+                    skip_sec,
+                    dur_sec,
+                    cfg,
+                    seg_idx=idx,
+                    total_segs=len(segs),
+                    events_before=total_added,
                 )
 
+            stopped_early = self._backfill_stop.is_set()
             self._backfill_status = {
                 "running": False,
-                "text": f"D6 大门回溯完成，共新增/匹配 {total_added} 条出入事件",
+                "text": f"D6 大门回溯{'已停止' if stopped_early else '完成'}，共新增/匹配 {total_added} 条出入事件",
                 "events_added": total_added,
             }
             self.events.publish("person_update", {"date_str": date_str, "backfill_done": True})
@@ -596,68 +618,85 @@ class EntranceMonitorWorker:
         skip_sec: int,
         dur_sec: int,
         cfg: dict[str, Any],
+        *,
+        seg_idx: int,
+        total_segs: int,
+        events_before: int,
     ) -> int:
-        download_url = f"{self.nvr.base_url}/ISAPI/ContentMgmt/download"
-        xml_body = (
-            '<?xml version="1.0" encoding="utf-8"?>'
-            f"<downloadRequest><playbackURI>{xml_escape(playback_uri)}</playbackURI></downloadRequest>"
-        )
-        added = 0
-        try:
-            with self.nvr._new_client(timeout=15.0) as client:
-                with client.stream(
-                    "POST",
-                    download_url,
-                    content=xml_body.encode("utf-8"),
-                    headers={"Content-Type": "application/xml"},
-                ) as resp:
-                    if resp.status_code >= 400:
-                        raise RuntimeError(f"ISAPI download HTTP {resp.status_code}")
+        # When only a short slice deep inside a large NVR segment is requested,
+        # RTSP playback seeks on the NVR in ~1s instead of decoding hours of prior footage.
+        prefer_rtsp = skip_sec > 300 and dur_sec < max(120, int(skip_sec / 4))
 
-                    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", "pipe:0", "-an"]
-                    if skip_sec > 0:
-                        cmd += ["-ss", str(skip_sec)]
-                    cmd += [
-                        "-t",
-                        str(dur_sec),
-                        "-vf",
-                        f"fps=3,scale={self.FRAME_W}:{self.FRAME_H}",
-                        "-pix_fmt",
-                        "bgr24",
-                        "-f",
-                        "rawvideo",
-                        "pipe:1",
-                    ]
-                    proc = subprocess.Popen(
-                        cmd,
-                        stdin=subprocess.PIPE,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
-                    )
+        if not prefer_rtsp:
+            download_url = f"{self.nvr.base_url}/ISAPI/ContentMgmt/download"
+            xml_body = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                f"<downloadRequest><playbackURI>{xml_escape(playback_uri)}</playbackURI></downloadRequest>"
+            )
+            try:
+                with self.nvr._new_client(timeout=httpx.Timeout(15.0, read=120.0)) as client:
+                    with client.stream(
+                        "POST",
+                        download_url,
+                        content=xml_body.encode("utf-8"),
+                        headers={"Content-Type": "application/xml"},
+                    ) as resp:
+                        if resp.status_code >= 400:
+                            raise RuntimeError(f"ISAPI download HTTP {resp.status_code}")
 
-                    def _pump() -> None:
-                        try:
-                            assert proc.stdin is not None
-                            for chunk in resp.iter_bytes(chunk_size=65536):
-                                if self._stop_event.is_set() or proc.poll() is not None:
-                                    break
-                                if chunk:
-                                    proc.stdin.write(chunk)
-                        except (BrokenPipeError, OSError):
-                            pass
-                        finally:
-                            with contextlib.suppress(OSError):
-                                if proc.stdin:
-                                    proc.stdin.close()
+                        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "8", "-i", "pipe:0", "-an"]
+                        if skip_sec > 0:
+                            cmd += ["-ss", str(skip_sec)]
+                        cmd += [
+                            "-t",
+                            str(dur_sec),
+                            "-vf",
+                            f"fps=2,scale={self.FRAME_W}:{self.FRAME_H}",
+                            "-pix_fmt",
+                            "bgr24",
+                            "-f",
+                            "rawvideo",
+                            "pipe:1",
+                        ]
+                        proc = subprocess.Popen(
+                            cmd,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
+                        )
 
-                    pump_th = threading.Thread(target=_pump, daemon=True)
-                    pump_th.start()
-                    added = self._consume_raw_frames(proc, clip_start, cfg)
-                    pump_th.join(timeout=3)
-                    return added
-        except Exception as exc:
-            logger.info("Door backfill HTTP /download fallback to RTSP (%s)", exc)
+                        def _pump() -> None:
+                            try:
+                                assert proc.stdin is not None
+                                for chunk in resp.iter_bytes(chunk_size=65536):
+                                    if self._stop_event.is_set() or self._backfill_stop.is_set() or proc.poll() is not None:
+                                        break
+                                    if chunk:
+                                        proc.stdin.write(chunk)
+                            except (BrokenPipeError, OSError):
+                                pass
+                            finally:
+                                with contextlib.suppress(OSError):
+                                    if proc.stdin:
+                                        proc.stdin.close()
+
+                        pump_th = threading.Thread(target=_pump, daemon=True)
+                        pump_th.start()
+                        added = self._consume_raw_frames(
+                            proc,
+                            clip_start,
+                            clip_end,
+                            cfg,
+                            fps=2.0,
+                            seg_idx=seg_idx,
+                            total_segs=total_segs,
+                            events_before=events_before,
+                        )
+                        pump_th.join(timeout=3)
+                        return added
+            except Exception as exc:
+                logger.info("Door backfill HTTP /download fallback to RTSP (%s)", exc)
 
         pb_url = self.nvr.build_playback_rtsp_url(ch_id, clip_start, clip_end)
         cmd = [
@@ -665,6 +704,8 @@ class EntranceMonitorWorker:
             "-hide_banner",
             "-loglevel",
             "error",
+            "-threads",
+            "4",
             "-rtsp_transport",
             "tcp",
             "-timeout",
@@ -689,31 +730,59 @@ class EntranceMonitorWorker:
             stderr=subprocess.PIPE,
             env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
         )
-        return self._consume_raw_frames(proc, clip_start, cfg)
+        return self._consume_raw_frames(
+            proc,
+            clip_start,
+            clip_end,
+            cfg,
+            fps=3.0,
+            seg_idx=seg_idx,
+            total_segs=total_segs,
+            events_before=events_before,
+        )
 
     def _consume_raw_frames(
         self,
         proc: subprocess.Popen[bytes],
         clip_start: datetime,
+        clip_end: datetime,
         cfg: dict[str, Any],
+        *,
+        fps: float,
+        seg_idx: int,
+        total_segs: int,
+        events_before: int,
     ) -> int:
         tracker = DoorTrackManager(cfg, self.reid)
         total_added = 0
         f_idx = 0
+        end_label = clip_end.strftime("%H:%M")
         try:
             assert proc.stdout is not None
-            while not self._stop_event.is_set():
+            while not self._stop_event.is_set() and not self._backfill_stop.is_set():
                 buf = proc.stdout.read(self.FRAME_BYTES)
                 if not buf or len(buf) < self.FRAME_BYTES:
                     break
                 f_idx += 1
                 if f_idx <= 2:
                     continue
+                sim_offset = float(f_idx) / fps
+                frame_dt = clip_start + timedelta(seconds=sim_offset)
+                if f_idx % 15 == 0:
+                    self._backfill_status = {
+                        "running": True,
+                        "text": f"正在分析 D6 录像 {frame_dt.strftime('%H:%M:%S')} / {end_label}（分段 {seg_idx}/{total_segs}）",
+                        "events_added": events_before + total_added,
+                    }
+
+                # Skip every other frame when no active tracks are in the doorway ROI
+                if not tracker._tracks and (f_idx % 2 == 1):
+                    continue
+
                 frame = np.frombuffer(buf, dtype=np.uint8).reshape((self.FRAME_H, self.FRAME_W, 3))
                 if float(frame[::8, ::8].std()) < 8.0:
                     continue
-                sim_offset = float(f_idx) / 3.0
-                frame_dt = clip_start + timedelta(seconds=sim_offset)
+
                 det = self.detector.detect_bgr(frame, conf=0.30, imgsz=640)
                 raw_events = tracker.step(
                     frame,
@@ -723,6 +792,11 @@ class EntranceMonitorWorker:
                 )
                 if raw_events:
                     total_added += self._emit_identified_events(raw_events, tracker, cfg, is_backfill=True)
+                    self._backfill_status = {
+                        "running": True,
+                        "text": f"正在分析 D6 录像 {frame_dt.strftime('%H:%M:%S')} / {end_label}（分段 {seg_idx}/{total_segs}）",
+                        "events_added": events_before + total_added,
+                    }
             leftover = tracker.flush_all()
             if leftover:
                 total_added += self._emit_identified_events(leftover, tracker, cfg, is_backfill=True)

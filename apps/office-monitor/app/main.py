@@ -955,6 +955,17 @@ def start_door_backfill_endpoint(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@app.post("/api/people/backfill/stop")
+def stop_door_backfill_endpoint(
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    if not orchestrator.door_worker:
+        raise HTTPException(status_code=503, detail="大门分析引擎未启用")
+    return orchestrator.door_worker.stop_door_backfill()
+
+
 @app.get("/api/people/images/{subpath:path}")
 def get_person_image(
     subpath: str,
