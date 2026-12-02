@@ -10,7 +10,9 @@ import subprocess
 import threading
 import time
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,7 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .asr import ASREngine
+from .asr import ASREngine, normalize_speech_pcm
 from .config import Settings
 from .db import Database
 from .entrance import EntranceMonitorWorker
@@ -79,8 +81,71 @@ class EventBus:
             pass
 
 
+def _try_put_static_unused():
+    pass
+
+
+class _AudioRingBuffer:
+    """Bounded PCM ring buffer indexed by cumulative monotonic sample offset."""
+
+    def __init__(self, max_samples: int = 16000 * 90) -> None:
+        self.max_samples = max_samples
+        self.total_samples = 0
+        self._base_sample = 0
+        self._chunks: deque[np.ndarray] = deque()
+
+    def append(self, chunk: np.ndarray) -> None:
+        arr = np.ascontiguousarray(chunk, dtype=np.float32)
+        if arr.size == 0:
+            return
+        self._chunks.append(arr)
+        self.total_samples += arr.size
+        while self.total_samples - self._base_sample > self.max_samples and len(self._chunks) > 1:
+            head = self._chunks.popleft()
+            self._base_sample += head.size
+
+    def slice_range(self, start_sample: int, end_sample: int) -> np.ndarray:
+        lo = max(self._base_sample, int(start_sample))
+        hi = min(self.total_samples, int(end_sample))
+        if hi <= lo:
+            return np.empty(0, dtype=np.float32)
+        parts: list[np.ndarray] = []
+        cursor = self._base_sample
+        for chunk in self._chunks:
+            c_end = cursor + chunk.size
+            if c_end <= lo:
+                cursor = c_end
+                continue
+            if cursor >= hi:
+                break
+            s_off = max(0, lo - cursor)
+            e_off = min(chunk.size, hi - cursor)
+            if e_off > s_off:
+                parts.append(chunk[s_off:e_off])
+            cursor = c_end
+        if not parts:
+            return np.empty(0, dtype=np.float32)
+        return parts[0].copy() if len(parts) == 1 else np.concatenate(parts)
+
+
+@dataclass
+class _PendingSpeechJob:
+    channel_id: int
+    channel_name: str
+    start_dt: datetime
+    end_dt: datetime
+    duration_sec: float
+    samples: np.ndarray
+    raw_rms: float
+    enqueued_mono: float
+    source: str = "live"
+
+
 class MonitorOrchestrator:
     """Coordinates NVR snapshot counting, live RTSP audio transcription, backfill, and AI summaries."""
+
+    OPEN_OFFICE_CHANNELS = frozenset({1, 2, 3, 4, 6, 7, 8})
+    CROSS_CHANNEL_HOLD_SEC = 1.8
 
     def __init__(
         self,
@@ -133,6 +198,11 @@ class MonitorOrchestrator:
 
         self._occupancy_thread: threading.Thread | None = None
         self._scheduler_thread: threading.Thread | None = None
+        self._asr_queue_lock = threading.Lock()
+        self._pending_speech: list[_PendingSpeechJob] = []
+        self._recent_speech_winners: list[tuple[int, float, float, float, float]] = []
+        self._asr_executor: ThreadPoolExecutor | None = None
+        self._asr_coord_thread: threading.Thread | None = None
 
     def start(self, loop: asyncio.AbstractEventLoop) -> None:
         self.events.attach_loop(loop)
@@ -148,7 +218,12 @@ class MonitorOrchestrator:
         )
         self._scheduler_thread.start()
 
-        if self.settings.audio_live_enabled:
+        if self.settings.audio_live_enabled and self.asr.loaded:
+            self._asr_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="asr-http")
+            self._asr_coord_thread = threading.Thread(
+                target=self._asr_coordinator_loop, name="asr-coordinator", daemon=True
+            )
+            self._asr_coord_thread.start()
             self.sync_audio_workers()
 
         if self.door_worker:
@@ -174,6 +249,11 @@ class MonitorOrchestrator:
             for ev in self._backfill_stops.values():
                 ev.set()
 
+        if self._asr_coord_thread:
+            self._asr_coord_thread.join(timeout=3)
+        if self._asr_executor:
+            self._asr_executor.shutdown(wait=False, cancel_futures=True)
+            self._asr_executor = None
         if self._occupancy_thread:
             self._occupancy_thread.join(timeout=4)
         if self._scheduler_thread:
@@ -475,10 +555,16 @@ class MonitorOrchestrator:
                 backoff = 2.0
 
                 assert proc.stdout is not None
+                ring = _AudioRingBuffer(max_samples=16000 * 90)
                 rec_chunks: list[np.ndarray] = []
                 rec_samples = 0
+                rec_speech_sec = 0.0
                 rec_start_dt = datetime.now(self.settings.tz)
                 seg_limit_samples = self.settings.recording_segment_seconds * 16000
+                pad_pre = int(0.30 * 16000)
+                pad_post = int(0.35 * 16000)
+                ch_info = self.db.get_channel(channel_id)
+                ch_name = ch_info["name"] if ch_info else f"通道 D{channel_id}"
 
                 while not self._stop_event.is_set() and not ch_stop.is_set():
                     buf = proc.stdout.read(chunk_bytes)
@@ -488,73 +574,81 @@ class MonitorOrchestrator:
                     if not np.all(np.isfinite(samples)) or float(np.max(np.abs(samples))) > 1.5:
                         continue
                     clean_chunk = np.ascontiguousarray(samples, dtype=np.float32)
-                    vad.accept_waveform(clean_chunk)
+                    ring.append(clean_chunk)
+                    vad_chunk = np.ascontiguousarray(
+                        np.clip(clean_chunk * self.asr.vad_gain, -0.95, 0.95),
+                        dtype=np.float32,
+                    )
+                    vad.accept_waveform(vad_chunk)
+                    now_rec_dt = datetime.now(self.settings.tz)
 
                     if self.settings.recordings_enabled:
-                        now_rec_dt = datetime.now(self.settings.tz)
                         if rec_chunks and now_rec_dt.strftime("%Y-%m-%d") != rec_start_dt.strftime("%Y-%m-%d"):
-                            self._flush_continuous_async(
-                                channel_id, rec_start_dt, now_rec_dt, rec_chunks, source="live"
-                            )
+                            if not self.settings.audio_skip_silent_recordings or rec_speech_sec >= 0.8:
+                                self._flush_continuous_async(
+                                    channel_id, rec_start_dt, now_rec_dt, rec_chunks, source="live"
+                                )
                             rec_chunks = []
                             rec_samples = 0
+                            rec_speech_sec = 0.0
                             rec_start_dt = now_rec_dt
                         rec_chunks.append(clean_chunk.copy())
                         rec_samples += clean_chunk.size
                         if rec_samples >= seg_limit_samples:
-                            self._flush_continuous_async(
-                                channel_id, rec_start_dt, now_rec_dt, rec_chunks, source="live"
-                            )
+                            if not self.settings.audio_skip_silent_recordings or rec_speech_sec >= 0.8:
+                                self._flush_continuous_async(
+                                    channel_id, rec_start_dt, now_rec_dt, rec_chunks, source="live"
+                                )
                             rec_chunks = []
                             rec_samples = 0
+                            rec_speech_sec = 0.0
                             rec_start_dt = now_rec_dt
 
                     while not vad.empty():
                         seg = vad.front
                         vad.pop()
-                        seg_samples = np.asarray(seg.samples, dtype=np.float32)
-                        duration_sec = float(seg_samples.size) / 16000.0
-                        end_dt = datetime.now(self.settings.tz) - timedelta(seconds=0.5)
-                        start_dt = end_dt - timedelta(seconds=duration_sec)
-
-                        text, rms, wav_bytes = self.asr.transcribe_samples(seg_samples, 16000)
-                        if not text:
+                        seg_raw_len = len(seg.samples)
+                        slice_start = seg.start - pad_pre
+                        slice_end = seg.start + seg_raw_len + pad_post
+                        clean_slice = ring.slice_range(slice_start, slice_end)
+                        if clean_slice.size < int(0.4 * 16000):
+                            continue
+                        raw_rms = float(np.sqrt(np.mean(np.square(clean_slice, dtype=np.float64))))
+                        raw_peak = float(np.max(np.abs(clean_slice)))
+                        if not np.isfinite(raw_rms) or raw_rms < self.asr.min_rms or raw_peak < 0.055:
                             continue
 
-                        audio_path = self._save_speech_clip(
-                            start_dt.strftime("%Y-%m-%d"), channel_id, start_dt, wav_bytes
-                        )
-                        ch_info = self.db.get_channel(channel_id)
-                        ch_name = ch_info["name"] if ch_info else f"通道 D{channel_id}"
-                        row = self.db.insert_transcript_dedup(
+                        dur_sec = float(clean_slice.size) / 16000.0
+                        tail_lag = max(0.0, float(ring.total_samples - min(ring.total_samples, slice_end)) / 16000.0)
+                        end_dt = now_rec_dt - timedelta(seconds=tail_lag)
+                        start_dt = end_dt - timedelta(seconds=dur_sec)
+                        rec_speech_sec += dur_sec
+
+                        job = _PendingSpeechJob(
                             channel_id=channel_id,
                             channel_name=ch_name,
-                            date_str=start_dt.strftime("%Y-%m-%d"),
-                            start_time=start_dt.isoformat(timespec="seconds"),
-                            end_time=end_dt.isoformat(timespec="seconds"),
-                            duration_sec=duration_sec,
-                            text=text,
+                            start_dt=start_dt,
+                            end_dt=end_dt,
+                            duration_sec=dur_sec,
+                            samples=clean_slice,
+                            raw_rms=raw_rms,
+                            enqueued_mono=time.monotonic(),
                             source="live",
-                            audio_rms=rms,
-                            audio_path=audio_path,
                         )
-                        now_iso = datetime.now(self.settings.tz).isoformat(timespec="seconds")
-                        self.audio_status[channel_id] = {
-                            "state": "listening",
-                            "last_audio_at": now_iso,
-                            "last_error": "",
-                        }
-                        if row:
-                            self.events.publish("transcript", row)
+                        with self._asr_queue_lock:
+                            if len(self._pending_speech) >= 64:
+                                self._pending_speech.pop(0)
+                            self._pending_speech.append(job)
 
                 if self.settings.recordings_enabled and rec_chunks:
-                    self._flush_continuous_recording(
-                        channel_id,
-                        rec_start_dt,
-                        datetime.now(self.settings.tz),
-                        rec_chunks,
-                        source="live",
-                    )
+                    if not self.settings.audio_skip_silent_recordings or rec_speech_sec >= 0.8:
+                        self._flush_continuous_recording(
+                            channel_id,
+                            rec_start_dt,
+                            datetime.now(self.settings.tz),
+                            rec_chunks,
+                            source="live",
+                        )
 
                 stderr_msg = ""
                 if proc.stderr:
@@ -599,6 +693,113 @@ class MonitorOrchestrator:
         }
 
     # ------------------------------------------------------------------
+    # Async cross-channel ASR coordinator
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _intervals_overlap(s1: float, e1: float, s2: float, e2: float) -> bool:
+        dur_min = max(0.5, min(max(0.1, e1 - s1), max(0.1, e2 - s2)))
+        ov = min(e1, e2) - max(s1, s2)
+        return (ov / dur_min) >= 0.40 or abs(s1 - s2) <= 1.8
+
+    def _asr_coordinator_loop(self) -> None:
+        while not self._stop_event.is_set():
+            now_mono = time.monotonic()
+            ready: list[_PendingSpeechJob] = []
+            with self._asr_queue_lock:
+                self._recent_speech_winners = [
+                    w for w in self._recent_speech_winners if (now_mono - w[4]) <= 12.0
+                ]
+                pending_snapshot = list(self._pending_speech)
+                still_waiting: list[_PendingSpeechJob] = []
+                for job in self._pending_speech:
+                    if (now_mono - job.enqueued_mono) >= self.CROSS_CHANNEL_HOLD_SEC:
+                        ready.append(job)
+                    else:
+                        still_waiting.append(job)
+                self._pending_speech = still_waiting
+                recent_snapshot = list(self._recent_speech_winners)
+
+            for job in ready:
+                if self._stop_event.is_set():
+                    break
+                suppress = False
+                if job.channel_id in self.OPEN_OFFICE_CHANNELS:
+                    js = job.start_dt.timestamp()
+                    je = job.end_dt.timestamp()
+                    for other in pending_snapshot:
+                        if other is job or other.channel_id == job.channel_id:
+                            continue
+                        if other.channel_id not in self.OPEN_OFFICE_CHANNELS:
+                            continue
+                        if self._intervals_overlap(js, je, other.start_dt.timestamp(), other.end_dt.timestamp()):
+                            if other.raw_rms > job.raw_rms * 1.10 and job.raw_rms < 0.070:
+                                suppress = True
+                                break
+                    if not suppress:
+                        for w_ch, ws, we, w_rms, _ in recent_snapshot:
+                            if w_ch == job.channel_id or w_ch not in self.OPEN_OFFICE_CHANNELS:
+                                continue
+                            if self._intervals_overlap(js, je, ws, we):
+                                if w_rms > job.raw_rms * 1.10 and job.raw_rms < 0.070:
+                                    suppress = True
+                                    break
+                if suppress:
+                    logger.debug(
+                        "Suppressed far-mic echo D%s (rms=%.4f)",
+                        job.channel_id,
+                        job.raw_rms,
+                    )
+                    continue
+
+                with self._asr_queue_lock:
+                    self._recent_speech_winners.append(
+                        (
+                            job.channel_id,
+                            job.start_dt.timestamp(),
+                            job.end_dt.timestamp(),
+                            job.raw_rms,
+                            now_mono,
+                        )
+                    )
+                if self._asr_executor is not None:
+                    self._asr_executor.submit(self._process_speech_job, job)
+
+            self._stop_event.wait(timeout=0.25)
+
+    def _process_speech_job(self, job: _PendingSpeechJob) -> None:
+        try:
+            text, rms, wav_bytes = self.asr.transcribe_samples(job.samples, 16000)
+            if not text:
+                return
+            audio_path = self._save_speech_clip(
+                job.start_dt.strftime("%Y-%m-%d"), job.channel_id, job.start_dt, wav_bytes
+            )
+            ch_info = self.db.get_channel(job.channel_id)
+            ch_name = ch_info["name"] if ch_info else job.channel_name
+            row = self.db.insert_transcript_dedup(
+                channel_id=job.channel_id,
+                channel_name=ch_name,
+                date_str=job.start_dt.strftime("%Y-%m-%d"),
+                start_time=job.start_dt.isoformat(timespec="seconds"),
+                end_time=job.end_dt.isoformat(timespec="seconds"),
+                duration_sec=job.duration_sec,
+                text=text,
+                source=job.source,
+                audio_rms=rms,
+                audio_path=audio_path,
+            )
+            now_iso = datetime.now(self.settings.tz).isoformat(timespec="seconds")
+            self.audio_status[job.channel_id] = {
+                "state": "listening",
+                "last_audio_at": now_iso,
+                "last_error": "",
+            }
+            if row:
+                self.events.publish("transcript", row)
+        except Exception as exc:
+            logger.warning("Async ASR job error on D%s: %s", job.channel_id, _redact_creds(str(exc)))
+
+    # ------------------------------------------------------------------
     # Audio clip & continuous MP3 recording helpers
     # ------------------------------------------------------------------
     def _save_speech_clip(
@@ -631,7 +832,8 @@ class MonitorOrchestrator:
             return None
 
         pcm = np.concatenate(pcm_chunks)
-        pcm16 = (np.clip(pcm, -1.0, 1.0) * 32767.0).astype(np.int16)
+        pcm_norm = normalize_speech_pcm(pcm, target_rms=0.075, max_peak=0.85, max_gain=5.0)
+        pcm16 = (np.clip(pcm_norm, -1.0, 1.0) * 32767.0).astype(np.int16)
 
         date_str = start_dt.strftime("%Y-%m-%d")
         rel_dir = Path("recordings") / date_str / "continuous" / f"d{channel_id}"
@@ -659,7 +861,7 @@ class MonitorOrchestrator:
                     "-c:a",
                     "libmp3lame",
                     "-b:a",
-                    "32k",
+                    "48k",
                     str(abs_file),
                 ],
                 input=pcm16.tobytes(),
@@ -739,7 +941,8 @@ class MonitorOrchestrator:
             stderr=subprocess.PIPE,
         )
         vad = self.asr.create_vad()
-        ring_buf = np.empty(0, dtype=np.float32)
+        ring = _AudioRingBuffer(max_samples=16000 * 90)
+        pending = np.empty(0, dtype=np.float32)
         added = 0
         try:
             assert proc.stdout is not None
@@ -751,15 +954,20 @@ class MonitorOrchestrator:
                 if valid_len <= 0:
                     continue
                 pcm = np.frombuffer(buf[:valid_len], dtype=np.float32).copy()
-                ring_buf = np.concatenate([ring_buf, pcm])
-                while ring_buf.size >= 512:
-                    win = ring_buf[:512]
-                    ring_buf = ring_buf[512:]
+                pending = np.concatenate([pending, pcm])
+                while pending.size >= 512:
+                    win = pending[:512]
+                    pending = pending[512:]
                     if not np.all(np.isfinite(win)) or float(np.max(np.abs(win))) > 1.5:
                         continue
-                    vad.accept_waveform(np.ascontiguousarray(win, dtype=np.float32))
-                    added += self._drain_vad_to_db(
+                    clean_win = np.ascontiguousarray(win, dtype=np.float32)
+                    ring.append(clean_win)
+                    win_rms = float(np.sqrt(np.mean(np.square(clean_win, dtype=np.float64))))
+                    gain = self.asr.vad_gain if win_rms < 0.12 else 1.0
+                    vad.accept_waveform(np.ascontiguousarray(np.clip(clean_win * gain, -0.95, 0.95), dtype=np.float32))
+                    seg_added, _ = self._drain_vad_to_db(
                         vad,
+                        ring,
                         rec["channel_id"],
                         rec["channel_name"],
                         start_dt,
@@ -767,9 +975,11 @@ class MonitorOrchestrator:
                         datetime.fromisoformat(rec["end_time"]) + timedelta(seconds=5),
                         source="recording",
                     )
+                    added += seg_added
             vad.flush()
-            added += self._drain_vad_to_db(
+            seg_added, _ = self._drain_vad_to_db(
                 vad,
+                ring,
                 rec["channel_id"],
                 rec["channel_name"],
                 start_dt,
@@ -777,6 +987,7 @@ class MonitorOrchestrator:
                 datetime.fromisoformat(rec["end_time"]) + timedelta(seconds=5),
                 source="recording",
             )
+            added += seg_added
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -886,9 +1097,11 @@ class MonitorOrchestrator:
                     self._publish_job(job_id)
 
                     vad = self.asr.create_vad()
+                    ring = _AudioRingBuffer(max_samples=16000 * 90)
                     sample_cursor = 0
-                    ring_buf = np.empty(0, dtype=np.float32)
+                    pending_buf = np.empty(0, dtype=np.float32)
                     seg_pcm_chunks: list[np.ndarray] = []
+                    seg_speech_sec = 0.0
 
                     for pcm in self.nvr.stream_recording_audio_pcm(
                         seg["playback_uri"],
@@ -900,29 +1113,39 @@ class MonitorOrchestrator:
                             break
                         if self.settings.recordings_enabled and pcm.size > 0:
                             seg_pcm_chunks.append(np.clip(pcm, -1.0, 1.0))
-                        ring_buf = np.concatenate([ring_buf, pcm])
-                        while ring_buf.size >= 512:
-                            win = ring_buf[:512]
-                            ring_buf = ring_buf[512:]
+                        pending_buf = np.concatenate([pending_buf, pcm])
+                        while pending_buf.size >= 512:
+                            win = pending_buf[:512]
+                            pending_buf = pending_buf[512:]
                             if not np.all(np.isfinite(win)) or float(np.max(np.abs(win))) > 1.5:
+                                ring.append(np.zeros(512, dtype=np.float32))
                                 sample_cursor += 512
                                 continue
-                            vad.accept_waveform(np.ascontiguousarray(win, dtype=np.float32))
-                            sample_cursor += 512
-                            transcripts_added += self._drain_vad_to_db(
-                                vad, ch, ch_name, clip_start, start_dt, end_dt
+                            clean_win = np.ascontiguousarray(win, dtype=np.float32)
+                            ring.append(clean_win)
+                            vad.accept_waveform(
+                                np.ascontiguousarray(np.clip(clean_win * self.asr.vad_gain, -0.95, 0.95), dtype=np.float32)
                             )
+                            sample_cursor += 512
+                            seg_added, seg_sp = self._drain_vad_to_db(
+                                vad, ring, ch, ch_name, clip_start, start_dt, end_dt
+                            )
+                            transcripts_added += seg_added
+                            seg_speech_sec += seg_sp
 
                     vad.flush()
-                    transcripts_added += self._drain_vad_to_db(
-                        vad, ch, ch_name, clip_start, start_dt, end_dt
+                    seg_added, seg_sp = self._drain_vad_to_db(
+                        vad, ring, ch, ch_name, clip_start, start_dt, end_dt
                     )
+                    transcripts_added += seg_added
+                    seg_speech_sec += seg_sp
 
                     if self.settings.recordings_enabled and seg_pcm_chunks:
-                        actual_end = clip_start + timedelta(seconds=float(sample_cursor) / 16000.0)
-                        self._flush_continuous_recording(
-                            ch, clip_start, actual_end, seg_pcm_chunks, source="backfill"
-                        )
+                        if not self.settings.audio_skip_silent_recordings or seg_speech_sec >= 0.8:
+                            actual_end = clip_start + timedelta(seconds=float(sample_cursor) / 16000.0)
+                            self._flush_continuous_recording(
+                                ch, clip_start, actual_end, seg_pcm_chunks, source="backfill"
+                            )
 
                     processed_sec = max(1, int(sample_cursor / 16000.0))
                     remaining_sec_for_ch = max(0, remaining_sec_for_ch - processed_sec)
@@ -962,19 +1185,28 @@ class MonitorOrchestrator:
     def _drain_vad_to_db(
         self,
         vad,
+        ring: _AudioRingBuffer,
         channel_id: int,
         channel_name: str,
         clip_start: datetime,
         window_start: datetime,
         window_end: datetime,
         source: str = "backfill",
-    ) -> int:
+    ) -> tuple[int, float]:
         added = 0
+        speech_sec = 0.0
+        pad_pre = int(0.30 * 16000)
+        pad_post = int(0.35 * 16000)
         while not vad.empty():
             vseg = vad.front
             vad.pop()
-            seg_samples = np.asarray(vseg.samples, dtype=np.float32)
-            speech_start_dt = clip_start + timedelta(seconds=float(vseg.start) / 16000.0)
+            seg_raw_len = len(vseg.samples)
+            s_lo = max(0, vseg.start - pad_pre)
+            s_hi = vseg.start + seg_raw_len + pad_post
+            seg_samples = ring.slice_range(s_lo, s_hi)
+            if seg_samples.size < int(0.4 * 16000):
+                continue
+            speech_start_dt = clip_start + timedelta(seconds=float(s_lo) / 16000.0)
             if speech_start_dt < window_start or speech_start_dt > window_end:
                 continue
             dur_s = float(seg_samples.size) / 16000.0
@@ -982,6 +1214,7 @@ class MonitorOrchestrator:
             text, rms, wav_bytes = self.asr.transcribe_samples(seg_samples, 16000)
             if not text:
                 continue
+            speech_sec += dur_s
             audio_path = self._save_speech_clip(
                 speech_start_dt.strftime("%Y-%m-%d"), channel_id, speech_start_dt, wav_bytes
             )
@@ -1000,7 +1233,7 @@ class MonitorOrchestrator:
             if row:
                 added += 1
                 self.events.publish("transcript", row)
-        return added
+        return added, speech_sec
 
     def _publish_job(self, job_id: str) -> None:
         job = self.db.get_backfill_job(job_id)

@@ -511,6 +511,7 @@ export default function App() {
             onSummaryUpdated={(s) =>
               setDashboard((prev) => (prev ? { ...prev, latest_summary: s } : prev))
             }
+            onReload={() => fetchDashboard()}
             onJumpToVideo={(channelId, iso) => handleJumpToVideo(channelId, iso)}
             onToast={notify}
           />

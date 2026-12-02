@@ -18,18 +18,109 @@ logger = logging.getLogger(__name__)
 
 _META_TOKEN_RE = re.compile(r"<\|[^|>]+\|>")
 _NON_WORD_RE = re.compile(r"[\W_]+", re.UNICODE)
-_NOISE_PHRASES = {"the", "yeah", "yes", "ok", "okay", "sure", "you", "oh", "ah", "uh", "um", "hmm"}
+_CHAR_RUN_RE = re.compile(r"(.)\1{3,}")
+_PHRASE_LOOP_RE = re.compile(r"([\u4e00-\u9fffA-Za-z0-9]{1,8})(?:[，,、。！？!?\s]*\1){3,}")
+_NOISE_PHRASES = {
+    "the",
+    "yeah",
+    "yes",
+    "ok",
+    "okay",
+    "sure",
+    "you",
+    "oh",
+    "ah",
+    "uh",
+    "um",
+    "hmm",
+    "嗯",
+    "啊",
+    "哦",
+    "呃",
+    "唔",
+    "唉",
+    "哎",
+    "对",
+    "对对",
+    "没有",
+    "好的",
+    "谢谢",
+    "再见",
+    "拜拜",
+    "喂",
+    "哈哈",
+    "哈哈哈",
+    "是的",
+}
 
 
-def clean_asr_text(raw_text: str) -> str:
-    """Strip model metadata tokens and reject trivial noise/punctuation."""
+def normalize_speech_pcm(
+    samples: np.ndarray,
+    *,
+    target_rms: float = 0.085,
+    max_peak: float = 0.82,
+    max_gain: float = 8.0,
+) -> np.ndarray:
+    """Linearly normalize float32 PCM to comfortable ASR speech level without clipping."""
+    arr = np.asarray(samples, dtype=np.float32)
+    if arr.size == 0:
+        return arr
+    rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
+    if not np.isfinite(rms) or rms < 1e-6:
+        return arr
+    gain = min(target_rms / rms, max_gain)
+    out = arr * gain
+    peak = float(np.max(np.abs(out)))
+    if peak > max_peak:
+        out = out * (max_peak / peak)
+    return out.astype(np.float32)
+
+
+def clean_asr_text(
+    raw_text: str,
+    *,
+    duration_sec: float = 0.0,
+    raw_rms: float = 1.0,
+) -> str:
+    """Strip model metadata tokens and reject hallucination loops, stutters, and ambient noise."""
     cleaned = _META_TOKEN_RE.sub("", raw_text or "").strip()
     if not cleaned:
         return ""
     meaningful = _NON_WORD_RE.sub("", cleaned)
     if len(meaningful) < 2:
         return ""
+
+    # 1. Abnormal speaking rate (>13 chars/sec over >=20 chars is virtually always a decoder loop)
+    if duration_sec > 0.5 and len(meaningful) >= 20 and (len(meaningful) / duration_sec) > 13.0:
+        return ""
+
+    # 2. Single-character repetition runaway (e.g., 我我我我我...)
+    rep_chars = sum(len(m.group(0)) for m in _CHAR_RUN_RE.finditer(meaningful))
+    has_long_char_run = any(len(m.group(0)) >= 6 for m in _CHAR_RUN_RE.finditer(meaningful))
+    if rep_chars >= len(meaningful) * 0.35 or (has_long_char_run and (len(meaningful) - rep_chars) < 4):
+        return ""
+    cleaned = _CHAR_RUN_RE.sub(r"\1", cleaned)
+
+    # 3. N-gram phrase repetition loop (e.g., 没有，没有，没有... / 那发给你，那发给你...)
+    loop_matches = list(_PHRASE_LOOP_RE.finditer(cleaned))
+    if loop_matches:
+        loop_span = sum(len(m.group(0)) for m in loop_matches)
+        has_severe_loop = False
+        for m in loop_matches:
+            unit = m.group(1)
+            if unit and m.group(0).count(unit) >= 5:
+                has_severe_loop = True
+                break
+        if has_severe_loop or loop_span >= len(cleaned) * 0.40:
+            return ""
+        cleaned = _PHRASE_LOOP_RE.sub(lambda m: f"{m.group(1)}，{m.group(1)}", cleaned).strip(" ，,、")
+
+    meaningful = _NON_WORD_RE.sub("", cleaned)
+    if len(meaningful) < 2:
+        return ""
     if meaningful.lower() in _NOISE_PHRASES:
+        return ""
+    if len(meaningful) <= 3 and raw_rms < 0.028:
         return ""
     return cleaned
 
@@ -57,10 +148,12 @@ class ASREngine:
         asr_api_url: str,
         asr_health_url: str,
         asr_timeout_sec: int = 45,
-        vad_threshold: float = 0.20,
-        min_speech_sec: float = 0.5,
-        max_speech_sec: float = 25.0,
-        min_rms: float = 0.012,
+        vad_threshold: float = 0.45,
+        min_silence_sec: float = 0.95,
+        min_speech_sec: float = 0.65,
+        max_speech_sec: float = 12.0,
+        min_rms: float = 0.018,
+        vad_gain: float = 2.2,
         max_concurrency: int = 2,
     ) -> None:
         self.models_dir = models_dir
@@ -68,9 +161,11 @@ class ASREngine:
         self.asr_health_url = asr_health_url.strip()
         self.asr_timeout_sec = asr_timeout_sec
         self.vad_threshold = vad_threshold
+        self.min_silence_sec = min_silence_sec
         self.min_speech_sec = min_speech_sec
         self.max_speech_sec = max_speech_sec
         self.min_rms = min_rms
+        self.vad_gain = vad_gain
         self._sem = threading.Semaphore(max(1, max_concurrency))
         self.vad_model_path = models_dir / "silero_vad.onnx"
         self.loaded = self.vad_model_path.exists()
@@ -111,7 +206,7 @@ class ASREngine:
             silero_vad=sherpa_onnx.SileroVadModelConfig(
                 model=str(self.vad_model_path),
                 threshold=self.vad_threshold,
-                min_silence_duration=0.55,
+                min_silence_duration=self.min_silence_sec,
                 min_speech_duration=self.min_speech_sec,
                 max_speech_duration=self.max_speech_sec,
                 window_size=512,
@@ -122,8 +217,8 @@ class ASREngine:
         )
         return sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=60)
 
-    def transcribe_wav_bytes(self, wav_bytes: bytes, filename: str = "speech.wav") -> str:
-        """Send WAV audio bytes to FunASR-Nano /transcribe endpoint."""
+    def _post_wav(self, wav_bytes: bytes, filename: str = "speech.wav") -> str:
+        """Send WAV audio bytes to FunASR-Nano /transcribe endpoint and return raw response."""
         with self._sem:
             with httpx.Client(timeout=float(self.asr_timeout_sec)) as client:
                 resp = client.post(
@@ -133,28 +228,41 @@ class ASREngine:
         if resp.status_code == 500 and "模型没有返回文字" in resp.text:
             return ""
         resp.raise_for_status()
-        return clean_asr_text(resp.text)
+        return resp.text
+
+    def transcribe_wav_bytes(self, wav_bytes: bytes, filename: str = "speech.wav") -> str:
+        """Send WAV audio bytes to FunASR-Nano /transcribe endpoint and sanitize output."""
+        return clean_asr_text(self._post_wav(wav_bytes, filename=filename))
 
     def transcribe_samples(
-        self, samples: np.ndarray, sample_rate: int = 16000
+        self,
+        samples: np.ndarray,
+        sample_rate: int = 16000,
+        *,
+        min_peak: float = 0.055,
     ) -> tuple[str, float, bytes]:
-        """Encode float32 speech segment to WAV and transcribe via FunASR-Nano.
+        """Linearly normalize speech segment, encode WAV, and transcribe via FunASR-Nano.
 
-        Returns (clean_text, rms, wav_bytes). wav_bytes is b"" when skipped/empty.
+        Returns (clean_text, raw_rms, wav_bytes). wav_bytes is b"" when skipped/empty.
         """
         if not self.loaded:
             raise RuntimeError(self.load_error or "VAD model is not loaded")
-        if samples.size < int(sample_rate * 0.4):
+        arr = np.asarray(samples, dtype=np.float32)
+        if arr.size < int(sample_rate * 0.4):
             return "", 0.0, b""
-        if not np.all(np.isfinite(samples)) or float(np.max(np.abs(samples))) > 1.5:
-            return "", 0.0, b""
-
-        rms = float(np.sqrt(np.mean(np.square(samples, dtype=np.float64))))
-        if not np.isfinite(rms) or rms < self.min_rms or rms > 1.0:
+        if not np.all(np.isfinite(arr)):
             return "", 0.0, b""
 
-        wav_bytes = pcm_float32_to_wav_bytes(samples, sample_rate=sample_rate)
-        text = self.transcribe_wav_bytes(wav_bytes)
+        raw_peak = float(np.max(np.abs(arr)))
+        raw_rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
+        if not np.isfinite(raw_rms) or raw_rms < self.min_rms or raw_peak < min_peak or raw_rms > 1.0:
+            return "", 0.0, b""
+
+        norm_arr = normalize_speech_pcm(arr)
+        wav_bytes = pcm_float32_to_wav_bytes(norm_arr, sample_rate=sample_rate)
+        raw_text = self._post_wav(wav_bytes)
+        dur_sec = float(arr.size) / float(sample_rate)
+        text = clean_asr_text(raw_text, duration_sec=dur_sec, raw_rms=raw_rms)
         if not text:
-            return "", rms, b""
-        return text, rms, wav_bytes
+            return "", raw_rms, b""
+        return text, raw_rms, wav_bytes

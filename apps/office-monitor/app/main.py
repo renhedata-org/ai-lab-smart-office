@@ -122,6 +122,10 @@ class DoorEventPatchRequest(BaseModel):
     direction: Literal["in", "out"]
 
 
+class TranscriptCleanupRequest(BaseModel):
+    date: str | None = None
+
+
 def _today_str() -> str:
     settings = get_settings()
     return datetime.now(settings.tz).strftime("%Y-%m-%d")
@@ -147,9 +151,11 @@ async def lifespan(app: FastAPI):
         asr_health_url=settings.asr_health_url,
         asr_timeout_sec=settings.asr_timeout_sec,
         vad_threshold=settings.audio_vad_threshold,
+        min_silence_sec=settings.audio_min_silence_sec,
         min_speech_sec=settings.audio_min_speech_sec,
         max_speech_sec=settings.audio_max_speech_sec,
         min_rms=settings.audio_min_rms,
+        vad_gain=settings.audio_vad_gain,
     )
     summarizer = DailySummarizer(settings)
     reid = PersonRecognitionEngine(settings, db)
@@ -589,17 +595,60 @@ def list_transcripts(
     return {"date": target_date, "total": db.count_transcripts(target_date), "items": items}
 
 
+@app.delete("/api/transcripts/{transcript_id}")
+def delete_transcript_endpoint(
+    transcript_id: int,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, bool]:
+    db: Database = request.app.state.db
+    settings = request.app.state.settings
+    audio_path = db.delete_transcript(transcript_id)
+    if audio_path is None:
+        raise HTTPException(status_code=404, detail="未找到该条转写记录")
+    if audio_path:
+        rec_root = settings.recordings_path.resolve()
+        abs_p = (settings.data_path / audio_path).resolve()
+        if abs_p.is_relative_to(rec_root) and abs_p.is_file():
+            abs_p.unlink(missing_ok=True)
+    return {"deleted": True}
+
+
+@app.post("/api/transcripts/cleanup")
+def cleanup_transcripts_endpoint(
+    payload: TranscriptCleanupRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    settings = request.app.state.settings
+    target_date = payload.date or _today_str()
+    res = db.cleanup_noisy_transcripts(target_date)
+    rec_root = settings.recordings_path.resolve()
+    for rp in res.pop("deleted_paths", []):
+        abs_p = (settings.data_path / rp).resolve()
+        if abs_p.is_relative_to(rec_root) and abs_p.is_file():
+            abs_p.unlink(missing_ok=True)
+    return {"date": target_date, **res}
+
+
 @app.get("/api/recordings")
 def list_recordings(
     request: Request,
     date: str | None = Query(default=None),
     channel_id: int | None = Query(default=None),
+    only_with_speech: bool = Query(default=False),
     limit: int = Query(default=200, ge=1, le=1000),
     _: str = Depends(require_auth),
 ) -> dict[str, Any]:
     db: Database = request.app.state.db
     target_date = date or _today_str()
-    items = db.list_audio_recordings(target_date, channel_id=channel_id, limit=limit)
+    items = db.list_audio_recordings(
+        target_date,
+        channel_id=channel_id,
+        only_with_speech=only_with_speech,
+        limit=limit,
+    )
     return {"date": target_date, "total": db.count_audio_recordings(target_date), "items": items}
 
 

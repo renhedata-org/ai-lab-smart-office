@@ -48,10 +48,13 @@ class Settings(BaseSettings):
     zone_reid_interval_polls: int = Field(default=2, ge=1, le=20)
 
     audio_live_enabled: bool = Field(default=True)
-    audio_vad_threshold: float = Field(default=0.20, ge=0.1, le=0.95)
-    audio_min_speech_sec: float = Field(default=0.5)
-    audio_max_speech_sec: float = Field(default=25.0)
-    audio_min_rms: float = Field(default=0.012)
+    audio_vad_threshold: float = Field(default=0.45, ge=0.1, le=0.95)
+    audio_min_silence_sec: float = Field(default=0.95, ge=0.3, le=4.0)
+    audio_min_speech_sec: float = Field(default=0.65, ge=0.2, le=5.0)
+    audio_max_speech_sec: float = Field(default=12.0, ge=5.0, le=30.0)
+    audio_min_rms: float = Field(default=0.018)
+    audio_vad_gain: float = Field(default=2.2, ge=1.0, le=6.0)
+    audio_skip_silent_recordings: bool = Field(default=True)
 
     asr_api_url: str = Field(default="http://host.docker.internal:10095/transcribe")
     asr_timeout_sec: int = Field(default=45, ge=5, le=300)

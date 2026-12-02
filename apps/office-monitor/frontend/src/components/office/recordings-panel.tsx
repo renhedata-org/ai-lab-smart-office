@@ -1,5 +1,5 @@
 import { AudioLines, History, Sparkles, Video } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button/base";
 import { StatefulButton, type ButtonState } from "@/components/motion/button/stateful";
@@ -21,6 +21,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/motion/select";
+import { Switch } from "@/components/motion/switch";
 import { AudioClipPlayer } from "@/components/office/audio-clip-player";
 import {
   api,
@@ -70,7 +71,27 @@ export function RecordingsPanel({
   );
   const [backfillState, setBackfillState] = useState<ButtonState>("idle");
   const [filterCh, setFilterCh] = useState("all");
+  const [onlyWithSpeech, setOnlyWithSpeech] = useState(true);
+  const [fetchedRecordings, setFetchedRecordings] = useState<RecordingItem[] | null>(null);
   const [transcribingIds, setTranscribingIds] = useState<Record<number, ButtonState>>({});
+
+  const loadRecordings = useCallback(async () => {
+    try {
+      const res = await api.recordings({
+        date,
+        channel_id: filterCh === "all" ? undefined : filterCh,
+        only_with_speech: onlyWithSpeech,
+        limit: 200,
+      });
+      setFetchedRecordings(res.items);
+    } catch {
+      // Keep fallback prop list if network hiccups
+    }
+  }, [date, filterCh, onlyWithSpeech]);
+
+  useEffect(() => {
+    loadRecordings();
+  }, [loadRecordings, recordings.length]);
 
   useEffect(() => {
     if (selectedChannels.length === 0 && channels.length > 0) {
@@ -131,6 +152,7 @@ export function RecordingsPanel({
       setTranscribingIds((prev) => ({ ...prev, [recId]: "success" }));
       onToast(`录音识别完成，新增 ${res.transcripts_added} 条转写`, "success");
       await onReload();
+      await loadRecordings();
     } catch (err) {
       setTranscribingIds((prev) => ({ ...prev, [recId]: "error" }));
       onToast(err instanceof Error ? err.message : "识别失败", "error");
@@ -142,9 +164,10 @@ export function RecordingsPanel({
   };
 
   const visibleRecordings =
-    filterCh === "all"
+    fetchedRecordings ??
+    (filterCh === "all"
       ? recordings
-      : recordings.filter((r) => String(r.channel_id) === filterCh);
+      : recordings.filter((r) => String(r.channel_id) === filterCh));
 
   return (
     <div className="grid grid-cols-1 gap-6 p-4 md:p-6 xl:grid-cols-[0.95fr_1.05fr]">
@@ -270,7 +293,15 @@ export function RecordingsPanel({
               自动按 3 分钟分段录制各监听通道音频，支持在线播放、下载与 FunASR 重识别
             </CardDescription>
           </div>
-          <CardAction>
+          <CardAction className="flex flex-wrap items-center gap-3">
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-muted-foreground">
+              <Switch
+                checked={onlyWithSpeech}
+                onCheckedChange={setOnlyWithSpeech}
+                ariaLabel="仅看含对话录音"
+              />
+              <span>仅看含对话录音</span>
+            </label>
             <Select value={filterCh} onValueChange={setFilterCh}>
               <SelectTrigger className="h-8 w-36 rounded-full text-xs">
                 <SelectValue placeholder="全部通道" />
@@ -292,16 +323,22 @@ export function RecordingsPanel({
             {visibleRecordings.length === 0 ? (
               <div className="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
                 <AudioLines className="size-6 opacity-60" />
-                <span>当日暂无已落盘连续录音，实时拾音每 3 分钟自动保存一段，也可通过左侧回溯立即生成。</span>
+                <span>
+                  {onlyWithSpeech
+                    ? "当日暂无包含人声对话的录音片段，可关闭「仅看含对话录音」查看全部连续录制文件。"
+                    : "当日暂无已落盘连续录音，系统仅在检测到人声说话时自动落盘 MP3，也可通过左侧回溯立即生成。"}
+                </span>
               </div>
             ) : (
-              visibleRecordings.map((rec) => (
+              visibleRecordings.map((rec) => {
+                const txCnt = rec.transcript_count ?? 0;
+                return (
                 <div
                   key={rec.id}
                   className="space-y-2.5 rounded-xl border border-border bg-muted/25 p-3"
                 >
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <AnimatedBadge status="info" size="sm" showIcon={false}>
                         D{rec.channel_id} · {rec.channel_name}
                       </AnimatedBadge>
@@ -312,12 +349,27 @@ export function RecordingsPanel({
                       >
                         {rec.source === "backfill" ? "回溯录制" : "实时录制"}
                       </AnimatedBadge>
+                      {txCnt > 0 ? (
+                        <AnimatedBadge status="success" size="sm" showIcon={false}>
+                          含 {txCnt} 条对话
+                        </AnimatedBadge>
+                      ) : (
+                        <AnimatedBadge status="neutral" size="sm" showIcon={false}>
+                          静音片段
+                        </AnimatedBadge>
+                      )}
                     </div>
                     <span className="text-muted-foreground">
                       {formatTimeShort(rec.start_time)}–{formatTimeShort(rec.end_time)} ·{" "}
                       {Math.round(rec.duration_sec)}s · {formatBytes(rec.size_bytes)}
                     </span>
                   </div>
+
+                  {rec.preview_text && (
+                    <p className="truncate rounded-lg bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground">
+                      「{rec.preview_text}」
+                    </p>
+                  )}
 
                   <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
                     <AudioClipPlayer
@@ -354,7 +406,8 @@ export function RecordingsPanel({
                     </StatefulButton>
                   </div>
                 </div>
-              ))
+                );
+              })
             )}
           </div>
         </CardContent>

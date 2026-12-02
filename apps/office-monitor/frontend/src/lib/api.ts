@@ -66,6 +66,8 @@ export interface RecordingItem {
   created_at: string;
   stream_url: string;
   download_url: string;
+  transcript_count?: number;
+  preview_text?: string;
 }
 
 export interface SummaryTopic {
@@ -369,14 +371,30 @@ export const api = {
       `/api/transcripts?${qs.toString()}`,
     );
   },
-  recordings: (params: { date?: string; channel_id?: string }) => {
+  recordings: (params: { date?: string; channel_id?: string; only_with_speech?: boolean; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params.date) qs.set("date", params.date);
     if (params.channel_id) qs.set("channel_id", params.channel_id);
+    if (params.only_with_speech) qs.set("only_with_speech", "true");
+    if (params.limit) qs.set("limit", String(params.limit));
     return requestJson<{ date: string; total: number; items: RecordingItem[] }>(
       `/api/recordings?${qs.toString()}`,
     );
   },
+  deleteTranscript: (transcriptId: number) =>
+    requestJson<{ deleted: boolean }>(`/api/transcripts/${transcriptId}`, {
+      method: "DELETE",
+    }),
+  cleanupTranscripts: (date?: string) =>
+    requestJson<{
+      date: string;
+      deleted_count: number;
+      hallucination_count: number;
+      echo_count: number;
+    }>("/api/transcripts/cleanup", {
+      method: "POST",
+      body: JSON.stringify({ date: date || null }),
+    }),
   transcribeRecording: (recordingId: number) =>
     requestJson<{ recording_id: number; transcripts_added: number }>(
       `/api/recordings/file/${recordingId}/transcribe`,

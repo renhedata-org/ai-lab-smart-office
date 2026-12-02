@@ -21,7 +21,7 @@ from .config import Settings
 
 logger = logging.getLogger(__name__)
 
-AUDIO_FILTER_CHAIN = "highpass=f=100,lowpass=f=3800,volume=18dB,alimiter=limit=0.95"
+AUDIO_FILTER_CHAIN = "aresample=16000,highpass=f=120,lowpass=f=3600,afftdn=nr=10:nf=-32:tn=1"
 
 
 def parse_nvr_timestamp(ts: str, tz) -> datetime:

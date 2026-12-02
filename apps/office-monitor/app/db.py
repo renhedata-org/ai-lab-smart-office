@@ -369,6 +369,15 @@ class Database:
         row["audio_url"] = f"/api/recordings/clip/{row['id']}" if ap else ""
         return row
 
+    OPEN_OFFICE_CHANNELS = frozenset({1, 2, 3, 4, 6, 7, 8})
+
+    @staticmethod
+    def _parse_dt_safe(iso_str: str) -> datetime | None:
+        try:
+            return datetime.fromisoformat(iso_str)
+        except Exception:
+            return None
+
     def insert_transcript_dedup(
         self,
         *,
@@ -383,19 +392,25 @@ class Database:
         audio_rms: float,
         audio_path: str = "",
     ) -> dict[str, Any] | None:
-        """Insert a transcript segment unless a near-duplicate exists within ±4 seconds."""
+        """Insert a transcript segment unless same-channel dup or weaker open-office echo exists."""
         cleaned = text.strip()
         if not cleaned:
             return None
-        try:
-            start_dt = datetime.fromisoformat(start_time)
+        start_dt = self._parse_dt_safe(start_time)
+        end_dt = self._parse_dt_safe(end_time)
+        if start_dt is not None:
             window_lo = (start_dt - timedelta(seconds=4)).isoformat(timespec="seconds")
             window_hi = (start_dt + timedelta(seconds=4)).isoformat(timespec="seconds")
-        except ValueError:
-            window_lo = start_time
-            window_hi = start_time
+            cross_lo = (start_dt - timedelta(seconds=5)).isoformat(timespec="seconds")
+            cross_hi = ((end_dt or start_dt) + timedelta(seconds=5)).isoformat(timespec="seconds")
+        else:
+            window_lo = window_hi = cross_lo = cross_hi = start_time
 
         now = self._now_iso()
+        new_rms = float(audio_rms or 0.0)
+        new_s = start_dt.timestamp() if start_dt else 0.0
+        new_e = end_dt.timestamp() if end_dt else (new_s + max(0.5, float(duration_sec or 0.5)))
+
         with self._lock:
             existing = self._conn.execute(
                 """
@@ -409,6 +424,41 @@ class Database:
                 old_text = row["text"].strip()
                 if old_text == cleaned or old_text in cleaned or cleaned in old_text:
                     return None
+
+            # Cross-channel open-office echo dedup
+            if channel_id in self.OPEN_OFFICE_CHANNELS and start_dt is not None:
+                peers = self._conn.execute(
+                    """
+                    SELECT id, channel_id, start_time, end_time, duration_sec, audio_rms
+                    FROM transcripts
+                    WHERE date_str = ? AND channel_id != ?
+                      AND start_time BETWEEN ? AND ?
+                    """,
+                    (date_str, channel_id, cross_lo, cross_hi),
+                ).fetchall()
+                to_replace: list[int] = []
+                for p in peers:
+                    if int(p["channel_id"]) not in self.OPEN_OFFICE_CHANNELS:
+                        continue
+                    p_st = self._parse_dt_safe(p["start_time"])
+                    p_en = self._parse_dt_safe(p["end_time"])
+                    if p_st is None:
+                        continue
+                    ps = p_st.timestamp()
+                    pe = p_en.timestamp() if p_en else (ps + max(0.5, float(p["duration_sec"] or 0.5)))
+                    min_d = max(0.5, min(max(0.5, new_e - new_s), max(0.5, pe - ps)))
+                    ov = min(new_e, pe) - max(new_s, ps)
+                    if (ov / min_d) < 0.45:
+                        continue
+                    ex_rms = float(p["audio_rms"] or 0.0)
+                    if ex_rms > new_rms * 1.15 and new_rms < 0.070:
+                        return None
+                    if new_rms > ex_rms * 1.20 and ex_rms < 0.070:
+                        to_replace.append(int(p["id"]))
+                if to_replace:
+                    self._conn.executemany(
+                        "DELETE FROM transcripts WHERE id = ?", [(rid,) for rid in to_replace]
+                    )
 
             cur = self._conn.execute(
                 """
@@ -515,6 +565,88 @@ class Database:
                 (date_str,),
             ).fetchone()
         return int(row["cnt"]) if row else 0
+
+    def delete_transcript(self, transcript_id: int) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT audio_path FROM transcripts WHERE id = ?", (transcript_id,)
+            ).fetchone()
+            if not row:
+                return None
+            ap = row["audio_path"] or ""
+            self._conn.execute("DELETE FROM transcripts WHERE id = ?", (transcript_id,))
+            self._conn.commit()
+        return ap
+
+    def cleanup_noisy_transcripts(self, date_str: str) -> dict[str, Any]:
+        """Remove hallucination loops and weaker overlapping open-office echoes for a date."""
+        from .asr import clean_asr_text
+
+        rows = self.list_transcripts_chronological(date_str, limit=5000)
+        drop_ids: set[int] = set()
+        drop_paths: list[str] = []
+        hallucination_count = 0
+        echo_count = 0
+
+        surviving: list[tuple[int, int, float, float, float, str]] = []
+        for r in rows:
+            tid = int(r["id"])
+            cleaned = clean_asr_text(
+                r["text"],
+                duration_sec=float(r.get("duration_sec") or 0.0),
+                raw_rms=1.0,
+            )
+            if not cleaned:
+                drop_ids.add(tid)
+                if r.get("audio_path"):
+                    drop_paths.append(r["audio_path"])
+                hallucination_count += 1
+                continue
+            st_dt = self._parse_dt_safe(r["start_time"])
+            en_dt = self._parse_dt_safe(r["end_time"])
+            if st_dt is None:
+                continue
+            st_ts = st_dt.timestamp()
+            en_ts = en_dt.timestamp() if en_dt else (st_ts + max(0.5, float(r.get("duration_sec") or 0.5)))
+            surviving.append(
+                (tid, int(r["channel_id"]), st_ts, en_ts, float(r.get("audio_rms") or 0.0), r.get("audio_path") or "")
+            )
+
+        # Suppress weaker overlapping open-office echoes against strongest overlapping channel
+        for i in range(len(surviving)):
+            tid_a, ch_a, sa, ea, rms_a, ap_a = surviving[i]
+            if tid_a in drop_ids or ch_a not in self.OPEN_OFFICE_CHANNELS:
+                continue
+            for j in range(len(surviving)):
+                if i == j:
+                    continue
+                tid_b, ch_b, sb, eb, rms_b, _ = surviving[j]
+                if ch_b == ch_a or ch_b not in self.OPEN_OFFICE_CHANNELS or tid_b in drop_ids:
+                    continue
+                if sb > ea + 1.0 or sa > eb + 1.0:
+                    continue
+                min_d = max(0.5, min(max(0.5, ea - sa), max(0.5, eb - sb)))
+                ov = min(ea, eb) - max(sa, sb)
+                if (ov / min_d) >= 0.45 and rms_a < rms_b * 0.90:
+                    drop_ids.add(tid_a)
+                    if ap_a:
+                        drop_paths.append(ap_a)
+                    echo_count += 1
+                    break
+
+        if drop_ids:
+            with self._lock:
+                self._conn.executemany(
+                    "DELETE FROM transcripts WHERE id = ?", [(tid,) for tid in drop_ids]
+                )
+                self._conn.commit()
+
+        return {
+            "deleted_count": len(drop_ids),
+            "hallucination_count": hallucination_count,
+            "echo_count": echo_count,
+            "deleted_paths": drop_paths,
+        }
 
     def insert_summary(
         self,
@@ -738,6 +870,7 @@ class Database:
         date_str: str,
         *,
         channel_id: int | None = None,
+        only_with_speech: bool = False,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
         sql = (
@@ -749,11 +882,48 @@ class Database:
         if channel_id is not None:
             sql += " AND channel_id = ?"
             params.append(channel_id)
+        fetch_limit = 4000 if only_with_speech else limit
         sql += " ORDER BY start_time DESC, id DESC LIMIT ?"
-        params.append(limit)
+        params.append(fetch_limit)
+
+        tx_sql = "SELECT channel_id, start_time, text FROM transcripts WHERE date_str = ?"
+        tx_params: list[Any] = [date_str]
+        if channel_id is not None:
+            tx_sql += " AND channel_id = ?"
+            tx_params.append(channel_id)
+        tx_sql += " ORDER BY start_time ASC"
+
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        return [self._enrich_recording(dict(r)) for r in rows]
+            tx_rows = self._conn.execute(tx_sql, tx_params).fetchall()
+
+        tx_by_ch: dict[int, list[tuple[str, str]]] = {}
+        for tr in tx_rows:
+            tx_by_ch.setdefault(int(tr["channel_id"]), []).append((tr["start_time"], tr["text"]))
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            rec = self._enrich_recording(dict(r))
+            ch_txs = tx_by_ch.get(int(rec["channel_id"]), [])
+            cnt = 0
+            preview = ""
+            rs_dt = self._parse_dt_safe(rec["start_time"])
+            re_dt = self._parse_dt_safe(rec["end_time"])
+            lo = (rs_dt - timedelta(seconds=3)).isoformat(timespec="seconds") if rs_dt else rec["start_time"]
+            hi = (re_dt + timedelta(seconds=3)).isoformat(timespec="seconds") if re_dt else rec["end_time"]
+            for t_start, t_txt in ch_txs:
+                if lo <= t_start <= hi:
+                    cnt += 1
+                    if not preview:
+                        preview = t_txt
+            rec["transcript_count"] = cnt
+            rec["preview_text"] = preview[:120]
+            if only_with_speech and cnt == 0:
+                continue
+            out.append(rec)
+            if len(out) >= limit:
+                break
+        return out
 
     def get_audio_recording(self, recording_id: int) -> dict[str, Any] | None:
         with self._lock:
