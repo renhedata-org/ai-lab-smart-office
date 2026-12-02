@@ -40,21 +40,9 @@ RUN mkdir -p /app/models /data \
 
 RUN mkdir -p /app/models/face /app/models/reid \
     && curl -fsSL -L "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip" -o /tmp/buffalo_s.zip \
-    && python3 -c "import zipfile, shutil; z=zipfile.ZipFile('/tmp/buffalo_s.zip'); [open(f'/app/models/face/{n}','wb').write(z.read(n)) for n in ['det_500m.onnx','w600k_mbf.onnx']]" \
+    && python3 -c "import zipfile; z=zipfile.ZipFile('/tmp/buffalo_s.zip'); [open(f'/app/models/face/{n}','wb').write(z.read(n)) for n in ['det_500m.onnx','w600k_mbf.onnx']]" \
     && rm -f /tmp/buffalo_s.zip \
-    && python3 -c "import torch, torch.nn as nn, torch.nn.functional as F, torchvision.models as models; \
-class StripeReID(nn.Module): \
-    def __init__(self): \
-        super().__init__(); \
-        self.backbone = models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.DEFAULT).features; \
-    def forward(self, x): \
-        f = self.backbone(x); \
-        g = f.mean(dim=(2, 3)); \
-        s1 = f[:, :, 0:3, :].mean(dim=(2, 3)); \
-        s2 = f[:, :, 3:5, :].mean(dim=(2, 3)); \
-        s3 = f[:, :, 5:8, :].mean(dim=(2, 3)); \
-        return F.normalize(torch.cat([g, s1, s2, s3], dim=1), p=2, dim=1); \
-torch.onnx.export(StripeReID().eval(), torch.randn(1, 3, 256, 128), '/app/models/reid/reid_mv3.onnx', input_names=['input'], output_names=['embedding'], dynamic_axes={'input': {0: 'batch'}, 'embedding': {0: 'batch'}}, opset_version=17, dynamo=False)" \
+    && python3 -c "exec('import torch, torch.nn as nn, torch.nn.functional as F, torchvision.models as models\nclass StripeReID(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.backbone = models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.DEFAULT).features\n    def forward(self, x):\n        f = self.backbone(x)\n        return F.normalize(torch.cat([f.mean(dim=(2,3)), f[:,:,0:3,:].mean(dim=(2,3)), f[:,:,3:5,:].mean(dim=(2,3)), f[:,:,5:8,:].mean(dim=(2,3))], dim=1), p=2, dim=1)\ntorch.onnx.export(StripeReID().eval(), torch.randn(1,3,256,128), \"/app/models/reid/reid_mv3.onnx\", input_names=[\"input\"], output_names=[\"embedding\"], dynamic_axes={\"input\":{0:\"batch\"},\"embedding\":{0:\"batch\"}}, opset_version=17, dynamo=False)')" \
     && rm -rf /root/.cache/torch
 
 COPY app /app/app
