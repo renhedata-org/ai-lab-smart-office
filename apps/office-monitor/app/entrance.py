@@ -375,7 +375,7 @@ class EntranceMonitorWorker:
         is_backfill: bool = False,
         base_ts: float | None = None,
     ) -> int:
-        is_today = ev_dt.strftime("%Y-%m-%d") == datetime.now(self.settings.tz).strftime("%Y-%m-%d")
+        today_str = datetime.now(self.settings.tz).strftime("%Y-%m-%d")
         added = 0
         ch_id = int(door_cfg.get("channel_id", 6))
         for raw in raw_events:
@@ -408,7 +408,7 @@ class EntranceMonitorWorker:
                 snapshot_path=ident["snapshot_path"],
                 face_path=ident["face_path"],
                 track_id=raw["track_id"],
-                update_person_state=(not is_backfill) or (date_str == datetime.now(self.settings.tz).strftime("%Y-%m-%d")),
+                update_person_state=(not is_backfill) or (date_str == today_str),
             )
             added += 1
             self.events.publish("door_event", saved)
