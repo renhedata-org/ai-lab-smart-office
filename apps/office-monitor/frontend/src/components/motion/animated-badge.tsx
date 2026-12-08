@@ -42,6 +42,9 @@ export interface AnimatedBadgeProps extends Omit<
   showIcon?: boolean;
   pulse?: boolean;
   contentKey?: string | number;
+  /** Spring the pill's width when its content changes. Off by default: layout
+   * projection measures on every render, which adds up across lists. */
+  layout?: boolean | "position" | "size";
 }
 
 const STATUS_CLASS: Record<AnimatedBadgeStatus, string> = {
@@ -124,14 +127,18 @@ export function AnimatedBadge({
   showIcon = true,
   pulse = status === "loading",
   contentKey,
+  layout = false,
   className,
   style,
   ...rest
 }: AnimatedBadgeProps) {
   const reduce = useReducedMotion();
-  // Reduced motion skips the layout projection altogether: a zero-duration
-  // layout animation still paints one transformed frame.
-  const slotLayout = reduce ? false : ("position" as const);
+  // Layout projection measures the pill on every render, so it is opt-in for
+  // the few badges whose width change deserves a spring. Reduced motion skips
+  // it altogether: a zero-duration layout animation still paints one
+  // transformed frame.
+  const projectLayout = Boolean(layout) && !reduce;
+  const slotLayout = projectLayout ? ("position" as const) : false;
   const Icon = ICONS[status];
   // `0` is a real label; booleans and "" from conditional callers are not and
   // must not reserve the gap and an empty slot.
@@ -144,7 +151,7 @@ export function AnimatedBadge({
 
   return (
     <motion.span
-      layout={!reduce}
+      layout={projectLayout ? layout : false}
       transition={SPRING_LAYOUT}
       style={style}
       className={cn(
@@ -157,14 +164,12 @@ export function AnimatedBadge({
       {...rest}
     >
       {/* The pulse breathes through opacity alone. Scaling this layer would
-          shrink it inside the pill and open a ring between fill and border. */}
+          shrink it inside the pill and open a ring between fill and border.
+          A CSS keyframe keeps the perpetual loop off the JS frame loop. */}
       {pulse && !reduce ? (
-        <motion.span
+        <span
           aria-hidden
-          className="absolute inset-0 rounded-full bg-current"
-          initial={{ opacity: 0.06 }}
-          animate={{ opacity: [0.06, 0.18, 0.06] }}
-          transition={{ duration: 1.6, repeat: Infinity, ease: "easeInOut" }}
+          className="pointer-events-none absolute inset-0 animate-badge-pulse rounded-full bg-current"
         />
       ) : null}
       {/* The badge animates its width with a scale transform. Slots opt into
@@ -188,13 +193,9 @@ export function AnimatedBadge({
               className="col-start-1 row-start-1 inline-flex items-center justify-center"
             >
               {status === "loading" && !reduce && !icon ? (
-                <motion.span
-                  animate={{ rotate: 360 }}
-                  transition={{ duration: 1, repeat: Infinity, ease: "linear" }}
-                  className="inline-flex"
-                >
+                <span className="inline-flex animate-spin">
                   <Icon className={ICON_CLASS[size]} />
-                </motion.span>
+                </span>
               ) : (
                 (icon ?? <Icon className={ICON_CLASS[size]} />)
               )}

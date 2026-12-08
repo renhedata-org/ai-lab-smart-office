@@ -25,21 +25,29 @@ export function AnimatedNumber({
   const inView = useInView(ref, { once: true, amount: 0.6 });
   const reduce = useReducedMotion();
   const [display, setDisplay] = useState(0);
-  const fromRef = useRef(0);
+  // What is on screen right now (mid-flight included) and where it is headed.
+  const shownRef = useRef(0);
+  const targetRef = useRef(0);
 
   useEffect(() => {
     if (startOnView && !inView) return;
+    // Parent refreshes hand the same value back; nothing to animate.
+    if (value === targetRef.current && shownRef.current === value) return;
+    targetRef.current = value;
     if (reduce) {
-      fromRef.current = value;
+      shownRef.current = value;
       setDisplay(value);
       return;
     }
-    const controls = animate(fromRef.current, value, {
+    // Start from the displayed number so an interrupted roll does not jump.
+    const controls = animate(shownRef.current, value, {
       duration,
       ease: EASE_OUT,
-      onUpdate: (v) => setDisplay(v),
+      onUpdate: (v) => {
+        shownRef.current = v;
+        setDisplay(v);
+      },
     });
-    fromRef.current = value;
     return () => controls.stop();
   }, [value, duration, inView, startOnView, reduce]);
 

@@ -107,17 +107,15 @@ interface PartProps {
 function Spinner({ size, speed, reduce }: PartProps) {
   const stroke = Math.max(2, size * 0.09);
   const r = (size - stroke) / 2;
+  // A CSS keyframe rotates on the compositor; a motion `repeat: Infinity`
+  // loop would tick the JS frame loop for as long as the spinner is mounted.
   return (
-    <motion.svg
+    <svg
       width={size}
       height={size}
       viewBox={`0 0 ${size} ${size}`}
-      animate={reduce ? REDUCED.animate : { rotate: 360 }}
-      transition={
-        reduce
-          ? REDUCED.transition
-          : { duration: speed, ease: "linear", repeat: Infinity }
-      }
+      className={reduce ? "animate-pulse" : "animate-spin"}
+      style={reduce ? undefined : { animationDuration: `${speed}s` }}
     >
       <circle
         cx={size / 2}
@@ -135,7 +133,7 @@ function Spinner({ size, speed, reduce }: PartProps) {
         strokeWidth={stroke}
         strokeLinecap="round"
       />
-    </motion.svg>
+    </svg>
   );
 }
 

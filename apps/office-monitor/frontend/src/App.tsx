@@ -11,7 +11,7 @@ import {
   Sun,
   UserCheck,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import {
   AnimatedToastStack,
@@ -43,7 +43,10 @@ import {
   parseIsoToDateAndSec,
   UnauthorizedError,
   type BackfillJob,
+  type ChannelItem,
   type DashboardData,
+  type OccupancyEvent,
+  type OccupancySample,
   type PlaybackJumpTarget,
   type RecordingItem,
   type SummaryItem,
@@ -51,6 +54,86 @@ import {
 } from "@/lib/api";
 
 type SectionId = "overview" | "people" | "playback" | "conversations" | "recordings" | "assistant";
+
+/** Sections that display door/person derived data and need refetches on those events. */
+function isPeopleSection(id: SectionId): boolean {
+  return id === "overview" || id === "people";
+}
+/** door_event / person_update bursts are coalesced into one refetch per window. */
+const PEOPLE_REFRESH_DELAY_MS = 10_000;
+
+function channelTotals(channels: ChannelItem[]) {
+  let current_total = 0;
+  let counted_channels = 0;
+  let audio_active_channels = 0;
+  for (const ch of channels) {
+    if (ch.count_enabled) {
+      counted_channels += 1;
+      current_total += ch.count;
+    }
+    if (ch.audio_enabled) audio_active_channels += 1;
+  }
+  return { current_total, counted_channels, audio_active_channels };
+}
+
+// Mirrors the backend dashboard formulas (max / mean rounded to 0.1).
+function historyStats(history: OccupancySample[], fallback: number) {
+  if (!history.length) return { peak_count: fallback, avg_count: fallback };
+  let peak = history[0].total_count;
+  let sum = 0;
+  for (const s of history) {
+    if (s.total_count > peak) peak = s.total_count;
+    sum += s.total_count;
+  }
+  return { peak_count: peak, avg_count: Math.round((sum / history.length) * 10) / 10 };
+}
+
+function applyOccupancyEvent(prev: DashboardData, ev: OccupancyEvent): DashboardData {
+  const updates = new Map((ev.channels ?? []).map((u) => [u.channel_id, u]));
+  const channels = updates.size
+    ? prev.channels.map((ch) => {
+        const u = updates.get(ch.channel_id);
+        if (!u) return ch;
+        return {
+          ...ch,
+          count: u.count,
+          raw_count: u.raw_count,
+          boxes: u.boxes,
+          ignored_boxes: u.ignored_boxes,
+          inference_ms: u.inference_ms,
+          vision_error: u.vision_error,
+          sampled_at: u.sampled_at,
+          has_snapshot: ch.has_snapshot || !u.vision_error,
+        };
+      })
+    : prev.channels;
+
+  let history = prev.occupancy_history;
+  const sample = ev.sample;
+  if (sample && sample.date_str === prev.date) {
+    const last = history[history.length - 1];
+    if (last?.id === sample.id) {
+      history = [...history.slice(0, -1), sample];
+    } else {
+      const idx = history.findIndex((s) => s.id === sample.id);
+      if (idx >= 0) {
+        history = history.slice();
+        history[idx] = sample;
+      } else {
+        history = [...history, sample];
+      }
+    }
+  }
+
+  return {
+    ...prev,
+    channels,
+    current_total: ev.total_count,
+    last_poll_at: ev.sampled_at || prev.last_poll_at,
+    occupancy_history: history,
+    ...historyStats(history, ev.total_count),
+  };
+}
 
 const TABS: WorkspaceTab[] = [
   {
@@ -102,7 +185,6 @@ export default function App() {
   const [activeSection, setActiveSection] = useState<SectionId>("overview");
   const [selectedDate, setSelectedDate] = useState("");
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
-  const [snapshotNonce, setSnapshotNonce] = useState(() => Date.now());
   const [sseOnline, setSseOnline] = useState(false);
   const [refreshBtnState, setRefreshBtnState] = useState<ButtonState>("idle");
   const [isDark, setIsDark] = useState(true);
@@ -126,7 +208,6 @@ export default function App() {
       const target = dateOverride !== undefined ? dateOverride : selectedDate || undefined;
       const data = await api.dashboard(target);
       setDashboard(data);
-      setSnapshotNonce(Date.now());
       if (!selectedDate) {
         setSelectedDate(data.date);
       }
@@ -138,6 +219,35 @@ export default function App() {
       throw err;
     }
   }, [selectedDate]);
+
+  // The SSE subscription lives for the whole session; handlers read the latest
+  // view state through refs instead of reconnecting on every change.
+  const fetchDashboardRef = useRef(fetchDashboard);
+  fetchDashboardRef.current = fetchDashboard;
+  const activeSectionRef = useRef(activeSection);
+  activeSectionRef.current = activeSection;
+  const viewingTodayRef = useRef(true);
+  viewingTodayRef.current = !selectedDate || selectedDate === dashboard?.today;
+  const peopleStaleRef = useRef(false);
+  const peopleTimerRef = useRef<number | null>(null);
+
+  const flushPeopleRefresh = useCallback(() => {
+    peopleStaleRef.current = false;
+    setPeopleRefreshSignal((n) => n + 1);
+    if (viewingTodayRef.current) {
+      fetchDashboardRef.current().catch(() => {});
+    }
+  }, []);
+
+  const selectSection = useCallback(
+    (id: SectionId) => {
+      setActiveSection(id);
+      if (isPeopleSection(id) && peopleStaleRef.current) {
+        flushPeopleRefresh();
+      }
+    },
+    [flushPeopleRefresh],
+  );
 
   useEffect(() => {
     api
@@ -162,9 +272,15 @@ export default function App() {
     es.onopen = () => setSseOnline(true);
     es.onerror = () => setSseOnline(false);
 
-    es.addEventListener("occupancy", () => {
-      if (!selectedDate || selectedDate === dashboard?.today) {
-        fetchDashboard().catch(() => {});
+    es.addEventListener("occupancy", (ev) => {
+      try {
+        const payload = JSON.parse(ev.data) as OccupancyEvent;
+        setDashboard((prev) => {
+          if (!prev || payload.date_str !== prev.date) return prev;
+          return applyOccupancyEvent(prev, payload);
+        });
+      } catch {
+        // ignore malformed payload
       }
     });
 
@@ -227,25 +343,43 @@ export default function App() {
       }
     });
 
-    es.addEventListener("door_event", () => {
-      setPeopleRefreshSignal((n) => n + 1);
-      if (!selectedDate || selectedDate === dashboard?.today) {
-        fetchDashboard().catch(() => {});
+    const onPeopleChange = () => {
+      if (!isPeopleSection(activeSectionRef.current)) {
+        peopleStaleRef.current = true;
+        return;
       }
-    });
-
-    es.addEventListener("person_update", () => {
-      setPeopleRefreshSignal((n) => n + 1);
-      if (!selectedDate || selectedDate === dashboard?.today) {
-        fetchDashboard().catch(() => {});
-      }
-    });
+      if (peopleTimerRef.current !== null) return;
+      peopleTimerRef.current = window.setTimeout(() => {
+        peopleTimerRef.current = null;
+        if (isPeopleSection(activeSectionRef.current)) {
+          flushPeopleRefresh();
+        } else {
+          peopleStaleRef.current = true;
+        }
+      }, PEOPLE_REFRESH_DELAY_MS);
+    };
+    es.addEventListener("door_event", onPeopleChange);
+    es.addEventListener("person_update", onPeopleChange);
 
     return () => {
       es.close();
       setSseOnline(false);
+      if (peopleTimerRef.current !== null) {
+        window.clearTimeout(peopleTimerRef.current);
+        peopleTimerRef.current = null;
+      }
     };
-  }, [authState, selectedDate, dashboard?.today, fetchDashboard]);
+  }, [authState, flushPeopleRefresh]);
+
+  const handleChannelUpdated = useCallback((updated: ChannelItem) => {
+    setDashboard((prev) => {
+      if (!prev) return prev;
+      const channels = prev.channels.map((ch) =>
+        ch.channel_id === updated.channel_id ? { ...ch, ...updated } : ch,
+      );
+      return { ...prev, channels, ...channelTotals(channels) };
+    });
+  }, []);
 
   const handleRefreshOccupancy = async () => {
     setRefreshBtnState("loading");
@@ -447,7 +581,7 @@ export default function App() {
             logo={<Activity className="size-5 text-primary" />}
             groups={sidebarGroups}
             activeId={activeSection}
-            onSelect={(id) => setActiveSection(id as SectionId)}
+            onSelect={(id) => selectSection(id as SectionId)}
             footer={
               <div className="px-2 py-1 text-[11px] text-muted-foreground">
                 纯 CPU 视觉 · FunASR-Nano · vLLM
@@ -470,7 +604,7 @@ export default function App() {
           <WorkspaceTabBar
             tabs={TABS}
             activeTabId={activeSection}
-            onSelect={(id) => setActiveSection(id as SectionId)}
+            onSelect={(id) => selectSection(id as SectionId)}
           />
         }
         header={headerNode}
@@ -482,9 +616,8 @@ export default function App() {
         ) : activeSection === "overview" ? (
           <OverviewPanel
             dashboard={dashboard}
-            snapshotNonce={snapshotNonce}
-            onReload={() => fetchDashboard()}
-            onJumpToPlayback={(channelId) => handleJumpToVideo(channelId)}
+            onChannelUpdated={handleChannelUpdated}
+            onJumpToPlayback={handleJumpToVideo}
             onToast={notify}
           />
         ) : activeSection === "people" ? (
@@ -492,7 +625,7 @@ export default function App() {
             date={dashboard.date}
             channels={dashboard.channels}
             refreshSignal={peopleRefreshSignal}
-            onJumpToVideo={(channelId, iso) => handleJumpToVideo(channelId, iso)}
+            onJumpToVideo={handleJumpToVideo}
             onToast={notify}
           />
         ) : activeSection === "playback" ? (

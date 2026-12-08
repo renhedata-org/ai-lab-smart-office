@@ -6,6 +6,10 @@ import asyncio
 import base64
 import json
 import logging
+import math
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,7 +18,7 @@ from typing import Any, Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .asr import ASREngine
 from .auth import (
@@ -26,7 +30,9 @@ from .auth import (
 )
 from .config import get_settings
 from .db import Database
+from .ffmpeg_hw import get_hw_caps
 from .nvr import NVRClient
+from .onnx_session import active_provider, session_providers
 from .reid import PersonRecognitionEngine
 from .summarizer import DailySummarizer
 from .video import LiveStreamHub, PlaybackStreamManager
@@ -48,11 +54,41 @@ class LoginRequest(BaseModel):
     password: str
 
 
+MAX_IGNORE_ZONES = 20
+MIN_ZONE_POINTS = 3
+MAX_ZONE_POINTS = 32
+
+
 class ChannelPatchRequest(BaseModel):
     name: str | None = Field(default=None, max_length=40)
     zone: str | None = Field(default=None, max_length=40)
     count_enabled: bool | None = None
     audio_enabled: bool | None = None
+    # Normalized polygons; boxes whose center falls inside are not counted
+    ignore_zones: list[list[tuple[float, float]]] | None = None
+    # Explicit null clears the per-channel override; omitted keeps it
+    min_conf: float | None = Field(default=None, ge=0.05, le=0.95)
+
+    @field_validator("ignore_zones")
+    @classmethod
+    def _validate_ignore_zones(
+        cls, zones: list[list[tuple[float, float]]] | None
+    ) -> list[list[list[float]]] | None:
+        if zones is None:
+            return None
+        if len(zones) > MAX_IGNORE_ZONES:
+            raise ValueError(f"最多支持 {MAX_IGNORE_ZONES} 个忽略区域")
+        cleaned: list[list[list[float]]] = []
+        for poly in zones:
+            if not MIN_ZONE_POINTS <= len(poly) <= MAX_ZONE_POINTS:
+                raise ValueError(f"每个忽略区域需要 {MIN_ZONE_POINTS}–{MAX_ZONE_POINTS} 个顶点")
+            points: list[list[float]] = []
+            for x, y in poly:
+                if not (math.isfinite(x) and math.isfinite(y)):
+                    raise ValueError("忽略区域坐标必须是有限数值")
+                points.append([round(min(1.0, max(0.0, x)), 4), round(min(1.0, max(0.0, y)), 4)])
+            cleaned.append(points)
+        return cleaned
 
 
 class SummaryRequest(BaseModel):
@@ -108,8 +144,8 @@ class DoorConfigUpdateRequest(BaseModel):
     line_y2: float = 0.35
     in_side: str = "positive"
     zone_channels: list[int] = Field(default_factory=lambda: [3, 7, 1, 2, 4, 8])
-    face_threshold: float = 0.42
-    reid_threshold: float = 0.62
+    face_threshold: float = 0.36
+    reid_threshold: float = 0.50
 
 
 class DoorBackfillRequest(BaseModel):
@@ -131,10 +167,96 @@ def _today_str() -> str:
     return datetime.now(settings.tz).strftime("%Y-%m-%d")
 
 
+class SystemHealthCache:
+    """NVR / LLM / ASR health probes cached for TTL_SEC; stale values refresh in the background."""
+
+    TTL_SEC = 60.0
+
+    def __init__(self, nvr: NVRClient, summarizer: DailySummarizer, asr: ASREngine) -> None:
+        self._nvr = nvr
+        self._summarizer = summarizer
+        self._asr = asr
+        self._lock = threading.Lock()
+        self._first_probe_lock = threading.Lock()
+        self._value: dict[str, dict[str, Any]] | None = None
+        self._fetched_at = 0.0
+        self._refreshing = False
+
+    def _probe(self) -> dict[str, dict[str, Any]]:
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="health-probe") as pool:
+            nvr_f = pool.submit(self._nvr.check_health)
+            llm_f = pool.submit(self._summarizer.check_health)
+            asr_f = pool.submit(self._asr.check_health)
+            return {"nvr": nvr_f.result(), "llm": llm_f.result(), "asr": asr_f.result()}
+
+    def _store(self, value: dict[str, dict[str, Any]]) -> None:
+        with self._lock:
+            self._value = value
+            self._fetched_at = time.monotonic()
+
+    def _refresh_in_background(self) -> None:
+        try:
+            self._store(self._probe())
+        except Exception as exc:
+            logger.warning("System health refresh failed: %s", exc)
+        finally:
+            with self._lock:
+                self._refreshing = False
+
+    def get(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            value = self._value
+            stale = value is None or (time.monotonic() - self._fetched_at) >= self.TTL_SEC
+            start_refresh = stale and value is not None and not self._refreshing
+            if start_refresh:
+                self._refreshing = True
+        if value is None:
+            # Only the very first request waits; concurrent first callers share one probe
+            with self._first_probe_lock:
+                with self._lock:
+                    value = self._value
+                if value is None:
+                    value = self._probe()
+                    self._store(value)
+            return value
+        if start_refresh:
+            threading.Thread(
+                target=self._refresh_in_background, name="health-refresh", daemon=True
+            ).start()
+        return value
+
+
+def _channel_item(
+    channel: dict[str, Any],
+    live: dict[str, Any],
+    orchestrator: MonitorOrchestrator,
+) -> dict[str, Any]:
+    """Build the ChannelItem shape shared by /api/dashboard and PATCH /api/channels/{id}."""
+    det = live.get("detection") or {}
+    audio = live.get("audio") or {"state": "stopped", "last_audio_at": "", "last_error": ""}
+    return {
+        **channel,
+        "effective_min_conf": orchestrator.effective_min_conf(channel),
+        "count": det.get("count", 0),
+        "raw_count": det.get("raw_count", 0),
+        "boxes": det.get("boxes", []),
+        "ignored_boxes": det.get("ignored_boxes", []),
+        "inference_ms": det.get("inference_ms", 0),
+        "vision_error": det.get("error", ""),
+        "sampled_at": det.get("sampled_at") or orchestrator.latest_poll_at,
+        "has_snapshot": live.get("has_snapshot", False),
+        "audio_state": audio.get("state", "stopped"),
+        "last_audio_at": audio.get("last_audio_at", ""),
+        "audio_error": audio.get("last_error", ""),
+    }
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings = get_settings()
     settings.resolve_session_secret()
+    # Probe NVDEC/NVENC once before any camera ffmpeg starts (blocking probe off the event loop)
+    await asyncio.to_thread(get_hw_caps)
 
     db = Database(settings.data_path / "office_monitor.db", settings.tz)
     db.seed_channels(settings.channel_ids)
@@ -162,6 +284,7 @@ async def lifespan(app: FastAPI):
     orchestrator = MonitorOrchestrator(settings, db, nvr, detector, asr, summarizer, reid=reid)
     video_hub = LiveStreamHub(nvr)
     playback_mgr = PlaybackStreamManager(nvr, settings)
+    health_cache = SystemHealthCache(nvr, summarizer, asr)
 
     app.state.settings = settings
     app.state.db = db
@@ -173,6 +296,7 @@ async def lifespan(app: FastAPI):
     app.state.orchestrator = orchestrator
     app.state.video_hub = video_hub
     app.state.playback_mgr = playback_mgr
+    app.state.health_cache = health_cache
 
     loop = asyncio.get_running_loop()
     orchestrator.start(loop)
@@ -211,16 +335,15 @@ def serve_index() -> FileResponse:
 
 @app.get("/api/health")
 def health(request: Request) -> dict[str, Any]:
-    nvr: NVRClient = request.app.state.nvr
     detector: PeopleDetector = request.app.state.detector
     asr: ASREngine = request.app.state.asr
-    summarizer: DailySummarizer = request.app.state.summarizer
     orchestrator: MonitorOrchestrator = request.app.state.orchestrator
     reid: PersonRecognitionEngine = request.app.state.reid
 
-    nvr_info = nvr.check_health()
-    llm_info = summarizer.check_health()
-    asr_info = asr.check_health()
+    system = request.app.state.health_cache.get()
+    nvr_info = system["nvr"]
+    llm_info = system["llm"]
+    asr_info = system["asr"]
     door_status = orchestrator.door_worker.get_status() if orchestrator.door_worker else {"state": "disabled"}
     return {
         "status": "ok",
@@ -233,6 +356,7 @@ def health(request: Request) -> dict[str, Any]:
         "yolo_model": detector.model_path_used,
         "face_loaded": reid.face_loaded,
         "reid_loaded": reid.reid_loaded,
+        "inference_provider": active_provider(),
         "door_state": door_status.get("state", "stopped"),
         "asr_loaded": asr.loaded,
         "asr_reachable": asr_info["reachable"],
@@ -273,8 +397,6 @@ def get_dashboard(
     target_date = date or _today_str()
     db: Database = request.app.state.db
     orchestrator: MonitorOrchestrator = request.app.state.orchestrator
-    nvr: NVRClient = request.app.state.nvr
-    summarizer: DailySummarizer = request.app.state.summarizer
     detector: PeopleDetector = request.app.state.detector
     asr: ASREngine = request.app.state.asr
 
@@ -286,29 +408,13 @@ def get_dashboard(
     audio_active_channels = 0
 
     for ch in channels:
-        cid = ch["channel_id"]
-        st = live_state.get(cid, {})
-        det = st.get("detection") or {"count": 0, "boxes": [], "inference_ms": 0, "error": ""}
-        audio = st.get("audio") or {"state": "stopped", "last_audio_at": "", "last_error": ""}
+        item = _channel_item(ch, live_state.get(ch["channel_id"], {}), orchestrator)
         if ch["count_enabled"]:
             counted_channels += 1
-            current_total += int(det.get("count", 0))
+            current_total += int(item["count"])
         if ch["audio_enabled"]:
             audio_active_channels += 1
-        enriched_channels.append(
-            {
-                **ch,
-                "count": det.get("count", 0),
-                "boxes": det.get("boxes", []),
-                "inference_ms": det.get("inference_ms", 0),
-                "vision_error": det.get("error", ""),
-                "sampled_at": det.get("sampled_at", orchestrator.latest_poll_at),
-                "has_snapshot": st.get("has_snapshot", False),
-                "audio_state": audio.get("state", "stopped"),
-                "last_audio_at": audio.get("last_audio_at", ""),
-                "audio_error": audio.get("last_error", ""),
-            }
-        )
+        enriched_channels.append(item)
 
     samples = db.list_occupancy_samples(target_date)
     counts_series = [s["total_count"] for s in samples]
@@ -325,9 +431,7 @@ def get_dashboard(
     people_overview = db.get_person_daily_overview(target_date)
     door_status = orchestrator.door_worker.get_status() if orchestrator.door_worker else {"state": "disabled"}
 
-    nvr_health = nvr.check_health()
-    llm_health = summarizer.check_health()
-    asr_health = asr.check_health()
+    system_health = request.app.state.health_cache.get()
 
     return {
         "date": target_date,
@@ -353,14 +457,18 @@ def get_dashboard(
         "latest_summary": latest_summary,
         "backfill_jobs": jobs,
         "system": {
-            "nvr": nvr_health,
-            "llm": llm_health,
-            "asr": asr_health,
+            "nvr": system_health["nvr"],
+            "llm": system_health["llm"],
+            "asr": system_health["asr"],
             "yolo_loaded": detector.loaded,
             "yolo_model": detector.model_path_used,
             "asr_loaded": asr.loaded,
             "face_loaded": request.app.state.reid.face_loaded,
             "reid_loaded": request.app.state.reid.reid_loaded,
+            "inference_provider": active_provider(),
+            "inference_providers": session_providers(),
+            "ffmpeg_nvdec": get_hw_caps().nvdec_ok,
+            "ffmpeg_nvenc": get_hw_caps().nvenc_ok,
         },
     }
 
@@ -387,20 +495,31 @@ def patch_channel(
     db: Database = request.app.state.db
     orchestrator: MonitorOrchestrator = request.app.state.orchestrator
 
+    fields = payload.model_fields_set
+    update_kwargs: dict[str, Any] = {}
+    if "ignore_zones" in fields and payload.ignore_zones is not None:
+        update_kwargs["ignore_zones"] = payload.ignore_zones
+    if "min_conf" in fields:
+        update_kwargs["min_conf"] = payload.min_conf
+
     updated = db.update_channel(
         channel_id,
         name=payload.name,
         zone=payload.zone,
         count_enabled=payload.count_enabled,
         audio_enabled=payload.audio_enabled,
+        **update_kwargs,
     )
     if not updated:
         raise HTTPException(status_code=404, detail=f"Channel D{channel_id} not found")
 
     if payload.audio_enabled is not None:
         orchestrator.sync_audio_workers()
+    if update_kwargs:
+        orchestrator.refilter_channel(channel_id)
 
-    return updated
+    live = orchestrator.get_live_channel_state().get(channel_id, {})
+    return _channel_item(updated, live, orchestrator)
 
 
 @app.get("/api/channels/{channel_id}/snapshot.jpg")
@@ -567,6 +686,7 @@ async def channel_playback_clip(
         duration_sec=duration,
         quality="hd" if quality == "hd" else "sd",
         with_audio=True,
+        is_disconnected=request.is_disconnected,
     )
     return StreamingResponse(
         stream_iter,

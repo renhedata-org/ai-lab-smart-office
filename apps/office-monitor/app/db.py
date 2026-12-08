@@ -10,6 +10,11 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+# Face (ArcFace w600k_r50) + body (YoutuReID) embedding pair; vectors and thresholds from other pairs are not comparable.
+EMBEDDING_MODEL_VERSION = "w600k_r50+youtu_reid_2021nov"
+
+_UNSET: Any = object()
+
 
 class Database:
     """Thread-safe SQLite database wrapper for channels, occupancy, transcripts, and summaries."""
@@ -187,13 +192,24 @@ class Database:
                 );
                 """
             )
-            cols = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(transcripts)").fetchall()
-            }
-            if "audio_path" not in cols:
+            def _columns(table: str) -> set[str]:
+                return {row["name"] for row in self._conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+            if "audio_path" not in _columns("transcripts"):
                 self._conn.execute(
                     "ALTER TABLE transcripts ADD COLUMN audio_path TEXT NOT NULL DEFAULT ''"
+                )
+            channel_cols = _columns("channels")
+            if "ignore_zones_json" not in channel_cols:
+                self._conn.execute(
+                    "ALTER TABLE channels ADD COLUMN ignore_zones_json TEXT NOT NULL DEFAULT '[]'"
+                )
+            if "min_conf" not in channel_cols:
+                self._conn.execute("ALTER TABLE channels ADD COLUMN min_conf REAL")
+            if "model" not in _columns("person_embeddings"):
+                # '' marks legacy vectors produced before embedding models were versioned
+                self._conn.execute(
+                    "ALTER TABLE person_embeddings ADD COLUMN model TEXT NOT NULL DEFAULT ''"
                 )
             self._conn.commit()
 
@@ -212,33 +228,12 @@ class Database:
                 )
             self._conn.commit()
 
-    def list_channels(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT channel_id, name, zone, count_enabled, audio_enabled, updated_at "
-                "FROM channels ORDER BY channel_id ASC"
-            ).fetchall()
-        return [
-            {
-                "channel_id": r["channel_id"],
-                "name": r["name"],
-                "zone": r["zone"],
-                "count_enabled": bool(r["count_enabled"]),
-                "audio_enabled": bool(r["audio_enabled"]),
-                "updated_at": r["updated_at"],
-            }
-            for r in rows
-        ]
+    _CHANNEL_COLUMNS = (
+        "channel_id, name, zone, count_enabled, audio_enabled, updated_at, ignore_zones_json, min_conf"
+    )
 
-    def get_channel(self, channel_id: int) -> dict[str, Any] | None:
-        with self._lock:
-            r = self._conn.execute(
-                "SELECT channel_id, name, zone, count_enabled, audio_enabled, updated_at "
-                "FROM channels WHERE channel_id = ?",
-                (channel_id,),
-            ).fetchone()
-        if not r:
-            return None
+    @staticmethod
+    def _channel_row(r: sqlite3.Row) -> dict[str, Any]:
         return {
             "channel_id": r["channel_id"],
             "name": r["name"],
@@ -246,7 +241,24 @@ class Database:
             "count_enabled": bool(r["count_enabled"]),
             "audio_enabled": bool(r["audio_enabled"]),
             "updated_at": r["updated_at"],
+            "ignore_zones": json.loads(r["ignore_zones_json"] or "[]"),
+            "min_conf": r["min_conf"],
         }
+
+    def list_channels(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT {self._CHANNEL_COLUMNS} FROM channels ORDER BY channel_id ASC"
+            ).fetchall()
+        return [self._channel_row(r) for r in rows]
+
+    def get_channel(self, channel_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._conn.execute(
+                f"SELECT {self._CHANNEL_COLUMNS} FROM channels WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+        return self._channel_row(r) if r else None
 
     def update_channel(
         self,
@@ -256,7 +268,10 @@ class Database:
         zone: str | None = None,
         count_enabled: bool | None = None,
         audio_enabled: bool | None = None,
+        ignore_zones: list[list[list[float]]] | None = None,
+        min_conf: float | None | object = _UNSET,
     ) -> dict[str, Any] | None:
+        """Patch a channel; `ignore_zones` replaces all polygons, `min_conf=None` clears the override."""
         current = self.get_channel(channel_id)
         if not current:
             return None
@@ -264,15 +279,27 @@ class Database:
         new_zone = zone.strip() if zone is not None and zone.strip() else current["zone"]
         new_count = int(count_enabled) if count_enabled is not None else int(current["count_enabled"])
         new_audio = int(audio_enabled) if audio_enabled is not None else int(current["audio_enabled"])
+        new_zones = ignore_zones if ignore_zones is not None else current["ignore_zones"]
+        new_min_conf = current["min_conf"] if min_conf is _UNSET else min_conf
         now = self._now_iso()
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE channels
-                SET name = ?, zone = ?, count_enabled = ?, audio_enabled = ?, updated_at = ?
+                SET name = ?, zone = ?, count_enabled = ?, audio_enabled = ?,
+                    ignore_zones_json = ?, min_conf = ?, updated_at = ?
                 WHERE channel_id = ?
                 """,
-                (new_name, new_zone, new_count, new_audio, now, channel_id),
+                (
+                    new_name,
+                    new_zone,
+                    new_count,
+                    new_audio,
+                    json.dumps(new_zones, ensure_ascii=False),
+                    new_min_conf,
+                    now,
+                    channel_id,
+                ),
             )
             self._conn.commit()
         return self.get_channel(channel_id)
@@ -392,7 +419,18 @@ class Database:
         audio_rms: float,
         audio_path: str = "",
     ) -> dict[str, Any] | None:
-        """Insert a transcript segment unless same-channel dup or weaker open-office echo exists."""
+        """Insert a transcript segment unless it duplicates a same-channel row or an open-office peer.
+
+        Open-office peers (other open-office channels) are the same utterance when either
+        the audio overlaps strongly and one side is a much quieter echo, or the start times are
+        within 5 s / intervals overlap >= 30% of the shorter one and the normalized texts are
+        similar (SequenceMatcher ratio >= 0.5). Only the louder (higher audio_rms) copy is kept.
+        """
+        from difflib import SequenceMatcher
+
+        def _norm_text(value: str) -> str:
+            return "".join(ch for ch in value if ch.isalnum()).lower()
+
         cleaned = text.strip()
         if not cleaned:
             return None
@@ -401,7 +439,8 @@ class Database:
         if start_dt is not None:
             window_lo = (start_dt - timedelta(seconds=4)).isoformat(timespec="seconds")
             window_hi = (start_dt + timedelta(seconds=4)).isoformat(timespec="seconds")
-            cross_lo = (start_dt - timedelta(seconds=5)).isoformat(timespec="seconds")
+            # Wide enough to catch a long peer segment that started earlier but still overlaps
+            cross_lo = (start_dt - timedelta(seconds=40)).isoformat(timespec="seconds")
             cross_hi = ((end_dt or start_dt) + timedelta(seconds=5)).isoformat(timespec="seconds")
         else:
             window_lo = window_hi = cross_lo = cross_hi = start_time
@@ -429,13 +468,14 @@ class Database:
             if channel_id in self.OPEN_OFFICE_CHANNELS and start_dt is not None:
                 peers = self._conn.execute(
                     """
-                    SELECT id, channel_id, start_time, end_time, duration_sec, audio_rms
+                    SELECT id, channel_id, start_time, end_time, duration_sec, audio_rms, text
                     FROM transcripts
                     WHERE date_str = ? AND channel_id != ?
                       AND start_time BETWEEN ? AND ?
                     """,
                     (date_str, channel_id, cross_lo, cross_hi),
                 ).fetchall()
+                new_norm = _norm_text(cleaned)
                 to_replace: list[int] = []
                 for p in peers:
                     if int(p["channel_id"]) not in self.OPEN_OFFICE_CHANNELS:
@@ -447,14 +487,26 @@ class Database:
                     ps = p_st.timestamp()
                     pe = p_en.timestamp() if p_en else (ps + max(0.5, float(p["duration_sec"] or 0.5)))
                     min_d = max(0.5, min(max(0.5, new_e - new_s), max(0.5, pe - ps)))
-                    ov = min(new_e, pe) - max(new_s, ps)
-                    if (ov / min_d) < 0.45:
-                        continue
+                    ov_ratio = (min(new_e, pe) - max(new_s, ps)) / min_d
                     ex_rms = float(p["audio_rms"] or 0.0)
-                    if ex_rms > new_rms * 1.15 and new_rms < 0.070:
-                        return None
-                    if new_rms > ex_rms * 1.20 and ex_rms < 0.070:
-                        to_replace.append(int(p["id"]))
+                    # Far-mic echo: strong overlap and one side clearly quieter
+                    if ov_ratio >= 0.45:
+                        if ex_rms > new_rms * 1.15 and new_rms < 0.070:
+                            return None
+                        if new_rms > ex_rms * 1.20 and ex_rms < 0.070:
+                            to_replace.append(int(p["id"]))
+                            continue
+                    # Same sentence transcribed from two mics
+                    if abs(ps - new_s) <= 5.0 or ov_ratio >= 0.30:
+                        p_norm = _norm_text(p["text"] or "")
+                        if (
+                            new_norm
+                            and p_norm
+                            and SequenceMatcher(None, new_norm, p_norm, autojunk=False).ratio() >= 0.5
+                        ):
+                            if ex_rms >= new_rms:
+                                return None
+                            to_replace.append(int(p["id"]))
                 if to_replace:
                     self._conn.executemany(
                         "DELETE FROM transcripts WHERE id = ?", [(rid,) for rid in to_replace]
@@ -980,8 +1032,10 @@ class Database:
         "line_y2": 0.35,
         "in_side": "positive",
         "zone_channels": [3, 7, 1, 2, 4, 8],
-        "face_threshold": 0.42,
-        "reid_threshold": 0.62,
+        "face_threshold": 0.36,
+        "reid_threshold": 0.50,
+        # Thresholds are only meaningful for one embedding model pair; stored values from another pair are dropped.
+        "reid_model": EMBEDDING_MODEL_VERSION,
     }
 
     def get_kv(self, key: str, default: Any = None) -> Any:
@@ -1015,7 +1069,10 @@ class Database:
         stored = self.get_kv("door_config")
         cfg = dict(self.DEFAULT_DOOR_CONFIG)
         if isinstance(stored, dict):
+            if stored.get("reid_model") != EMBEDDING_MODEL_VERSION:
+                stored = {k: v for k, v in stored.items() if k not in ("face_threshold", "reid_threshold")}
             cfg.update(stored)
+            cfg["reid_model"] = EMBEDDING_MODEL_VERSION
         return cfg
 
     def save_door_config(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -1026,8 +1083,9 @@ class Database:
         for k in ("line_x1", "line_y1", "line_x2", "line_y2"):
             cfg[k] = round(max(0.02, min(0.98, float(cfg.get(k, self.DEFAULT_DOOR_CONFIG[k])))), 4)
         cfg["in_side"] = "negative" if cfg.get("in_side") == "negative" else "positive"
-        cfg["face_threshold"] = round(max(0.25, min(0.85, float(cfg.get("face_threshold", 0.42)))), 3)
-        cfg["reid_threshold"] = round(max(0.35, min(0.90, float(cfg.get("reid_threshold", 0.62)))), 3)
+        cfg["face_threshold"] = round(max(0.20, min(0.85, float(cfg.get("face_threshold", 0.36)))), 3)
+        cfg["reid_threshold"] = round(max(0.30, min(0.90, float(cfg.get("reid_threshold", 0.50)))), 3)
+        cfg["reid_model"] = EMBEDDING_MODEL_VERSION
         raw_zones = cfg.get("zone_channels") or []
         cfg["zone_channels"] = [int(c) for c in raw_zones if str(c).isdigit()]
         self.set_kv("door_config", cfg)
@@ -1195,6 +1253,7 @@ class Database:
         person_id: int,
         kind: str,
         vector_bytes: bytes,
+        model: str,
         date_str: str = "",
         quality: float = 0.0,
         image_path: str = "",
@@ -1206,23 +1265,23 @@ class Database:
             cur = self._conn.execute(
                 """
                 INSERT INTO person_embeddings
-                    (person_id, kind, date_str, vector_blob, quality, image_path, source, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (person_id, kind, date_str, vector_blob, quality, image_path, source, model, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (person_id, kind, date_str, vector_bytes, round(float(quality), 4), image_path, source, now),
+                (person_id, kind, date_str, vector_bytes, round(float(quality), 4), image_path, source, model, now),
             )
             row_id = int(cur.lastrowid)
             if kind == "face":
                 rows = self._conn.execute(
-                    "SELECT id FROM person_embeddings WHERE person_id = ? AND kind = 'face' "
+                    "SELECT id FROM person_embeddings WHERE person_id = ? AND kind = 'face' AND model = ? "
                     "ORDER BY quality DESC, id DESC",
-                    (person_id,),
+                    (person_id, model),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
                     "SELECT id FROM person_embeddings WHERE person_id = ? AND kind = 'body_day' AND date_str = ? "
-                    "ORDER BY quality DESC, id DESC",
-                    (person_id, date_str),
+                    "AND model = ? ORDER BY quality DESC, id DESC",
+                    (person_id, date_str, model),
                 ).fetchall()
             if len(rows) > max_keep:
                 drop_ids = [r["id"] for r in rows[max_keep:]]
@@ -1230,20 +1289,43 @@ class Database:
             self._conn.commit()
         return row_id
 
-    def list_embeddings_by_kind(self, kind: str, date_str: str = "") -> list[dict[str, Any]]:
+    def list_embeddings_by_kind(self, kind: str, *, model: str, date_str: str = "") -> list[dict[str, Any]]:
         sql = (
             "SELECT e.id, e.person_id, p.name AS person_name, p.status AS person_status, "
             "p.is_known AS is_known, e.vector_blob, e.quality, e.date_str "
             "FROM person_embeddings e JOIN persons p ON p.id = e.person_id "
-            "WHERE e.kind = ?"
+            "WHERE e.kind = ? AND e.model = ?"
         )
-        params: list[Any] = [kind]
+        params: list[Any] = [kind, model]
         if date_str:
             sql += " AND e.date_str = ?"
             params.append(date_str)
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
+
+    def list_embeddings_with_other_model(self, kind: str, model: str) -> list[dict[str, Any]]:
+        """Rows of `kind` not produced by `model`; callers re-embed them from `image_path` or delete them."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, person_id, date_str, quality, image_path, source FROM person_embeddings "
+                "WHERE kind = ? AND model != ? ORDER BY id ASC",
+                (kind, model),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def replace_embedding_vector(self, embedding_id: int, vector_bytes: bytes, model: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE person_embeddings SET vector_blob = ?, model = ? WHERE id = ?",
+                (vector_bytes, model, embedding_id),
+            )
+            self._conn.commit()
+
+    def delete_embedding(self, embedding_id: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM person_embeddings WHERE id = ?", (embedding_id,))
+            self._conn.commit()
 
     def merge_persons(self, source_id: int, target_id: int) -> dict[str, Any] | None:
         if source_id == target_id:

@@ -6,6 +6,7 @@ import secrets
 import urllib.parse
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 from pydantic import Field
@@ -39,8 +40,15 @@ class Settings(BaseSettings):
     llm_timeout_sec: int = Field(default=120)
 
     poll_interval_seconds: int = Field(default=30, ge=5, le=3600)
-    yolo_conf: float = Field(default=0.20, ge=0.05, le=0.95)
+    yolo_conf: float = Field(default=0.35, ge=0.05, le=0.95)
     yolo_imgsz: int = Field(default=1280)
+    snapshot_width: int = Field(default=1920, ge=320, le=3840)
+    snapshot_height: int = Field(default=1080, ge=240, le=2160)
+
+    # auto: use CUDA (ONNX Runtime + FFmpeg NVDEC/NVENC) when available, else CPU
+    inference_device: Literal["auto", "cuda", "cpu"] = Field(default="auto")
+    # GPU index as seen inside the container (compose/Coolify expose only the chosen GPU)
+    cuda_device_id: int = Field(default=0, ge=0)
 
     door_channel_id: int = Field(default=6)
     door_analysis_enabled: bool = Field(default=True)

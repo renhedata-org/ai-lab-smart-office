@@ -160,6 +160,17 @@
     --animate-action-settings: action-settings 720ms var(--ease-out) both;
     --animate-hero-rise: hero-rise 680ms var(--ease-out) both;
     --animate-hero-fade-rise: hero-fade-rise 760ms var(--ease-out) both;
+    --animate-badge-pulse: badge-pulse 1.6s ease-in-out infinite;
+
+    @keyframes badge-pulse {
+        0%,
+        100% {
+            opacity: 0.06;
+        }
+        50% {
+            opacity: 0.18;
+        }
+    }
 
     @keyframes hero-rise {
         from {

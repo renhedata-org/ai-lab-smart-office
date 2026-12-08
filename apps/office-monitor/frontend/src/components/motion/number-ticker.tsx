@@ -144,10 +144,16 @@ function Digit({
   const reduce = useReducedMotion();
   const columnRef = useRef<HTMLSpanElement>(null);
 
+  // The last digit that played the blur; re-renders that only flip the
+  // stagger delay (or hand back the same value) must not replay it.
+  const blurredDigitRef = useRef<number | null>(null);
+
   useEffect(() => {
     if (reduce || !blur || !columnRef.current || !Number.isFinite(digit)) {
       return;
     }
+    if (blurredDigitRef.current === digit) return;
+    blurredDigitRef.current = digit;
 
     const node = columnRef.current;
     const controls = animate(

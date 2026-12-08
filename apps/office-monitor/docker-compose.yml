@@ -14,5 +14,14 @@ services:
     env_file:
       - .env
     environment:
-      - CUDA_VISIBLE_DEVICES=
       - TZ=Asia/Shanghai
+      - INFERENCE_DEVICE=${INFERENCE_DEVICE:-auto}
+      # Index inside the container: only the reserved GPU below is visible, so it is 0
+      - CUDA_DEVICE_ID=${CUDA_DEVICE_ID:-0}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu, compute, utility, video]

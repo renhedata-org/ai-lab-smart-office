@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import subprocess
 import threading
@@ -21,7 +20,8 @@ from .config import Settings
 
 logger = logging.getLogger(__name__)
 
-AUDIO_FILTER_CHAIN = "aresample=16000,highpass=f=120,lowpass=f=3600,afftdn=nr=10:nf=-32:tn=1"
+# No spectral denoiser: afftdn on 8 kHz G.711 audio eats quiet speech and starves the VAD.
+AUDIO_FILTER_CHAIN = "aresample=16000,highpass=f=120,lowpass=f=3600"
 
 
 def parse_nvr_timestamp(ts: str, tz) -> datetime:
@@ -119,10 +119,14 @@ class NVRClient:
             }
 
     def fetch_snapshot(self, channel_id: int) -> bytes:
-        """Fetch live JPEG snapshot for a channel via ISAPI StreamingProxy."""
+        """Fetch live JPEG snapshot for a channel via ISAPI StreamingProxy at the configured resolution."""
         url = f"{self.base_url}/ISAPI/ContentMgmt/StreamingProxy/channels/{channel_id}01/picture"
+        params = {
+            "videoResolutionWidth": self.settings.snapshot_width,
+            "videoResolutionHeight": self.settings.snapshot_height,
+        }
         with self._new_client(timeout=8.0) as client:
-            resp = client.get(url)
+            resp = client.get(url, params=params)
             resp.raise_for_status()
             if not resp.content or not resp.content.startswith(b"\xff\xd8"):
                 raise RuntimeError(f"Channel {channel_id} returned invalid JPEG payload")
@@ -360,7 +364,6 @@ class NVRClient:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
         )
         bytes_per_chunk = 512 * 4 * 10
         try:

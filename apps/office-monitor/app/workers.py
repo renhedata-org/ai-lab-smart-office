@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import re
 import subprocess
+import statistics
 import threading
 import time
 import uuid
@@ -33,9 +33,49 @@ logger = logging.getLogger(__name__)
 
 _RTSP_CRED_RE = re.compile(r"rtsp://[^@\s]+@")
 
+# Detector runs at this floor so per-channel thresholds can be re-applied without re-inference.
+DETECTION_FLOOR_CONF = 0.15
+COUNT_SMOOTHING_POLLS = 3
+
 
 def _redact_creds(text: str) -> str:
     return _RTSP_CRED_RE.sub("rtsp://***@", text or "")
+
+
+def _point_in_polygon(x: float, y: float, poly: list[list[float]]) -> bool:
+    """Even-odd ray casting test on a normalized [[x, y], ...] polygon."""
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(poly[i][0]), float(poly[i][1])
+        xj, yj = float(poly[j][0]), float(poly[j][1])
+        if (yi > y) != (yj > y):
+            x_cross = xi + (y - yi) * (xj - xi) / (yj - yi)
+            if x < x_cross:
+                inside = not inside
+        j = i
+    return inside
+
+
+def split_detection_boxes(
+    boxes: list[dict[str, Any]],
+    min_conf: float,
+    ignore_zones: list[list[list[float]]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (counted, ignored): boxes >= min_conf, split by whether their center is in an ignore zone."""
+    counted: list[dict[str, Any]] = []
+    ignored: list[dict[str, Any]] = []
+    for box in boxes:
+        if float(box.get("conf", 0.0)) < min_conf:
+            continue
+        cx = 0.5 * (box["x1"] + box["x2"])
+        cy = 0.5 * (box["y1"] + box["y2"])
+        if any(len(zone) >= 3 and _point_in_polygon(cx, cy, zone) for zone in ignore_zones):
+            ignored.append(box)
+        else:
+            counted.append(box)
+    return counted, ignored
 
 
 class EventBus:
@@ -181,6 +221,8 @@ class MonitorOrchestrator:
         self._cache_lock = threading.Lock()
         self.latest_snapshots: dict[int, bytes] = {}
         self.latest_detections: dict[int, dict[str, Any]] = {}
+        # Last COUNT_SMOOTHING_POLLS raw (floor-conf) frames per channel, newest last
+        self._raw_history: dict[int, deque[dict[str, Any]]] = {}
         self.latest_poll_at: str = ""
         self.channel_errors: dict[int, str] = {}
 
@@ -260,6 +302,91 @@ class MonitorOrchestrator:
             self._scheduler_thread.join(timeout=4)
 
     # ------------------------------------------------------------------
+    # Per-channel detection filtering (ignore zones, min confidence, smoothing)
+    # ------------------------------------------------------------------
+    def effective_min_conf(self, channel: dict[str, Any]) -> float:
+        """Channel min-confidence override, or the global YOLO_CONF default."""
+        override = channel.get("min_conf")
+        return float(override) if override is not None else float(self.settings.yolo_conf)
+
+    def _stale_after_sec(self) -> float:
+        return 3.0 * float(self.settings.poll_interval_seconds)
+
+    @staticmethod
+    def _empty_detection(sampled_at: str, error: str) -> dict[str, Any]:
+        return {
+            "count": 0,
+            "raw_count": 0,
+            "boxes": [],
+            "ignored_boxes": [],
+            "inference_ms": 0,
+            "sampled_at": sampled_at,
+            "error": error,
+            "width": 0,
+            "height": 0,
+        }
+
+    def _build_channel_detection_locked(
+        self, channel: dict[str, Any], history: deque[dict[str, Any]]
+    ) -> dict[str, Any]:
+        """Filter cached raw frames under the channel's current settings. Caller holds _cache_lock."""
+        min_conf = self.effective_min_conf(channel)
+        zones = channel.get("ignore_zones") or []
+        latest = history[-1]
+        counts: list[int] = []
+        boxes: list[dict[str, Any]] = []
+        ignored: list[dict[str, Any]] = []
+        for frame in history:
+            counted, frame_ignored = split_detection_boxes(frame["boxes"], min_conf, zones)
+            counts.append(len(counted))
+            if frame is latest:
+                boxes, ignored = counted, frame_ignored
+        return {
+            "count": int(statistics.median_low(counts)),
+            "raw_count": len(boxes),
+            "boxes": boxes,
+            "ignored_boxes": ignored,
+            "inference_ms": latest["inference_ms"],
+            "sampled_at": latest["sampled_at"],
+            "error": "",
+            "width": latest["width"],
+            "height": latest["height"],
+        }
+
+    def refilter_channel(self, channel_id: int) -> dict[str, Any] | None:
+        """Re-apply current channel settings to cached raw detections; returns the updated detection."""
+        channel = self.db.get_channel(channel_id)
+        if not channel:
+            return None
+        with self._cache_lock:
+            history = self._raw_history.get(channel_id)
+            current = self.latest_detections.get(channel_id)
+            if not history:
+                return dict(current) if current else None
+            det = self._build_channel_detection_locked(channel, history)
+            if current and current.get("error"):
+                det["error"] = current["error"]
+            self.latest_detections[channel_id] = det
+        return dict(det)
+
+    def _record_channel_failure(
+        self, channel: dict[str, Any], sampled_at: str, error: str, now_mono: float
+    ) -> dict[str, Any]:
+        """Keep the last smoothed count only while it is fresh; otherwise report 0 with the error."""
+        ch = channel["channel_id"]
+        with self._cache_lock:
+            history = self._raw_history.get(ch)
+            if history and (now_mono - history[-1]["mono"]) < self._stale_after_sec():
+                det = self._build_channel_detection_locked(channel, history)
+                det["error"] = error
+            else:
+                self._raw_history.pop(ch, None)
+                det = self._empty_detection(sampled_at, error)
+            self.latest_detections[ch] = det
+            self.channel_errors[ch] = error
+        return det
+
+    # ------------------------------------------------------------------
     # Occupancy polling
     # ------------------------------------------------------------------
     def _occupancy_loop(self) -> None:
@@ -274,11 +401,64 @@ class MonitorOrchestrator:
     def trigger_poll_now(self) -> dict[str, Any]:
         return self.poll_occupancy_once()
 
+    def _identify_zone_people(
+        self,
+        *,
+        bgr: np.ndarray,
+        boxes: list[dict[str, Any]],
+        channel: dict[str, Any],
+        date_str: str,
+        sampled_at: str,
+        door_cfg: dict[str, Any],
+    ) -> None:
+        """Identify known / today's arrived people inside office zones (Scheme B)."""
+        ch = channel["channel_id"]
+        for box in boxes:
+            feat = self.reid.extract_from_person_box(bgr, box)
+            ident = self.reid.identify_zone_person(
+                date_str=date_str,
+                face_vec=feat["face_vec"],
+                face_score=feat["face_score"],
+                body_vec=feat["body_vec"],
+                door_config=door_cfg,
+            )
+            if ident:
+                box["person_id"] = ident["person_id"]
+                box["person_name"] = ident["person_name"]
+                self.db.record_zone_sighting(
+                    person_id=ident["person_id"],
+                    person_name=ident["person_name"],
+                    channel_id=ch,
+                    channel_name=channel.get("name", f"通道 D{ch}"),
+                    zone=channel.get("zone", "办公区"),
+                    date_str=date_str,
+                    seen_at=sampled_at,
+                    match_method=ident["match_method"],
+                    match_score=ident["match_score"],
+                    bbox=box,
+                )
+
+    @staticmethod
+    def _carry_over_names(boxes: list[dict[str, Any]], prev_boxes: list[dict[str, Any]]) -> None:
+        """Preserve previous recognized names on non-ReID poll ticks if boxes overlap."""
+        named_prev = [pb for pb in prev_boxes if pb.get("person_name")]
+        if not named_prev:
+            return
+        for box in boxes:
+            b_cx = 0.5 * (box["x1"] + box["x2"])
+            b_cy = 0.5 * (box["y1"] + box["y2"])
+            for pb in named_prev:
+                p_cx = 0.5 * (pb["x1"] + pb["x2"])
+                p_cy = 0.5 * (pb["y1"] + pb["y2"])
+                if abs(b_cx - p_cx) <= 0.08 and abs(b_cy - p_cy) <= 0.08:
+                    box["person_id"] = pb["person_id"]
+                    box["person_name"] = pb["person_name"]
+                    break
+
     def poll_occupancy_once(self) -> dict[str, Any]:
         with self._poll_lock:
             channels = self.db.list_channels()
             channel_ids = [c["channel_id"] for c in channels]
-            count_enabled_map = {c["channel_id"]: c["count_enabled"] for c in channels}
 
             snapshots: dict[int, bytes] = {}
             fetch_errors: dict[int, str] = {}
@@ -315,105 +495,82 @@ class MonitorOrchestrator:
             )
             door_cfg = self.db.get_door_config() if run_zone_reid else {}
             zone_channels = set(door_cfg.get("zone_channels") or [])
-            ch_meta_map = {c["channel_id"]: c for c in channels}
 
             channel_counts: dict[str, int] = {}
             detections: dict[str, Any] = {}
             total_count = 0
 
-            for ch in channel_ids:
+            for channel in channels:
+                ch = channel["channel_id"]
                 jpg = snapshots.get(ch)
+                now_mono = time.monotonic()
                 if jpg is None:
-                    err = fetch_errors.get(ch, "抓图失败")
-                    with self._cache_lock:
-                        self.channel_errors[ch] = err
-                        prev = self.latest_detections.get(ch)
-                    channel_counts[str(ch)] = prev["count"] if prev else 0
-                    detections[str(ch)] = prev or {
-                        "count": 0,
-                        "boxes": [],
-                        "inference_ms": 0,
-                        "error": err,
-                    }
-                    continue
-
-                try:
-                    det = self.detector.detect_jpeg(jpg)
-                    det["sampled_at"] = sampled_at
-                    det["error"] = ""
-
-                    # Identify known / today's arrived people inside office zones (Scheme B)
-                    if run_zone_reid and ch in zone_channels and det["boxes"]:
-                        arr = np.frombuffer(jpg, dtype=np.uint8)
-                        bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                        if bgr is not None:
-                            ch_meta = ch_meta_map.get(ch, {})
-                            for box in det["boxes"]:
-                                feat = self.reid.extract_from_person_box(bgr, box)
-                                ident = self.reid.identify_zone_person(
-                                    date_str=date_str,
-                                    face_vec=feat["face_vec"],
-                                    face_score=feat["face_score"],
-                                    body_vec=feat["body_vec"],
-                                    door_config=door_cfg,
-                                )
-                                if ident:
-                                    box["person_id"] = ident["person_id"]
-                                    box["person_name"] = ident["person_name"]
-                                    self.db.record_zone_sighting(
-                                        person_id=ident["person_id"],
-                                        person_name=ident["person_name"],
-                                        channel_id=ch,
-                                        channel_name=ch_meta.get("name", f"通道 D{ch}"),
-                                        zone=ch_meta.get("zone", "办公区"),
+                    det = self._record_channel_failure(
+                        channel, sampled_at, fetch_errors.get(ch) or "抓图失败", now_mono
+                    )
+                else:
+                    try:
+                        bgr = cv2.imdecode(np.frombuffer(jpg, dtype=np.uint8), cv2.IMREAD_COLOR)
+                        if bgr is None:
+                            raise ValueError("Failed to decode JPEG image")
+                        min_conf = self.effective_min_conf(channel)
+                        raw = self.detector.detect_bgr(bgr, conf=min(DETECTION_FLOOR_CONF, min_conf))
+                        frame = {
+                            "boxes": raw["boxes"],
+                            "inference_ms": raw["inference_ms"],
+                            "width": raw["width"],
+                            "height": raw["height"],
+                            "sampled_at": sampled_at,
+                            "mono": now_mono,
+                        }
+                        counted, _ = split_detection_boxes(
+                            frame["boxes"], min_conf, channel.get("ignore_zones") or []
+                        )
+                        if run_zone_reid and ch in zone_channels:
+                            if counted:
+                                try:
+                                    self._identify_zone_people(
+                                        bgr=bgr,
+                                        boxes=counted,
+                                        channel=channel,
                                         date_str=date_str,
-                                        seen_at=sampled_at,
-                                        match_method=ident["match_method"],
-                                        match_score=ident["match_score"],
-                                        bbox=box,
+                                        sampled_at=sampled_at,
+                                        door_cfg=door_cfg,
                                     )
-                    else:
-                        # Preserve previous recognized names on non-ReID poll ticks if boxes overlap
-                        with self._cache_lock:
-                            prev_det = self.latest_detections.get(ch)
-                        if prev_det and prev_det.get("boxes") and det["boxes"]:
-                            for box in det["boxes"]:
-                                b_cx = 0.5 * (box["x1"] + box["x2"])
-                                b_cy = 0.5 * (box["y1"] + box["y2"])
-                                for pb in prev_det["boxes"]:
-                                    if pb.get("person_name"):
-                                        p_cx = 0.5 * (pb["x1"] + pb["x2"])
-                                        p_cy = 0.5 * (pb["y1"] + pb["y2"])
-                                        if abs(b_cx - p_cx) <= 0.08 and abs(b_cy - p_cy) <= 0.08:
-                                            box["person_id"] = pb["person_id"]
-                                            box["person_name"] = pb["person_name"]
-                                            break
+                                except Exception as exc:
+                                    logger.warning("Zone Re-ID failed on D%s: %s", ch, exc)
+                        elif counted:
+                            with self._cache_lock:
+                                prev_hist = self._raw_history.get(ch)
+                                prev_boxes = list(prev_hist[-1]["boxes"]) if prev_hist else []
+                            self._carry_over_names(counted, prev_boxes)
 
-                    with self._cache_lock:
-                        self.latest_snapshots[ch] = jpg
-                        self.latest_detections[ch] = det
-                        self.channel_errors[ch] = ""
-                    channel_counts[str(ch)] = det["count"]
-                    detections[str(ch)] = det
-                    if count_enabled_map.get(ch, True):
-                        total_count += det["count"]
-                except Exception as exc:
-                    err = str(exc)
-                    with self._cache_lock:
-                        self.latest_snapshots[ch] = jpg
-                        self.channel_errors[ch] = err
-                    channel_counts[str(ch)] = 0
-                    detections[str(ch)] = {
-                        "count": 0,
-                        "boxes": [],
-                        "inference_ms": 0,
-                        "error": err,
-                    }
+                        with self._cache_lock:
+                            hist = self._raw_history.get(ch)
+                            if hist is None or (
+                                hist and (now_mono - hist[-1]["mono"]) >= self._stale_after_sec()
+                            ):
+                                hist = deque(maxlen=COUNT_SMOOTHING_POLLS)
+                                self._raw_history[ch] = hist
+                            hist.append(frame)
+                            det = self._build_channel_detection_locked(channel, hist)
+                            self.latest_snapshots[ch] = jpg
+                            self.latest_detections[ch] = det
+                            self.channel_errors[ch] = ""
+                    except Exception as exc:
+                        with self._cache_lock:
+                            self.latest_snapshots[ch] = jpg
+                        det = self._record_channel_failure(channel, sampled_at, str(exc), now_mono)
+
+                channel_counts[str(ch)] = det["count"]
+                detections[str(ch)] = det
+                if channel["count_enabled"]:
+                    total_count += det["count"]
 
             with self._cache_lock:
                 self.latest_poll_at = sampled_at
 
-            self.db.insert_occupancy_sample(
+            sample_id = self.db.insert_occupancy_sample(
                 sampled_at=sampled_at,
                 date_str=date_str,
                 total_count=total_count,
@@ -426,6 +583,26 @@ class MonitorOrchestrator:
                 "date_str": date_str,
                 "total_count": total_count,
                 "channel_counts": channel_counts,
+                "sample": {
+                    "id": sample_id,
+                    "sampled_at": sampled_at,
+                    "date_str": date_str,
+                    "total_count": total_count,
+                    "channel_counts": channel_counts,
+                },
+                "channels": [
+                    {
+                        "channel_id": int(ch_key),
+                        "count": det["count"],
+                        "raw_count": det["raw_count"],
+                        "boxes": det["boxes"],
+                        "ignored_boxes": det["ignored_boxes"],
+                        "inference_ms": det["inference_ms"],
+                        "vision_error": det["error"],
+                        "sampled_at": det["sampled_at"],
+                    }
+                    for ch_key, det in detections.items()
+                ],
             }
             self.events.publish("occupancy", payload)
             return payload
@@ -446,14 +623,15 @@ class MonitorOrchestrator:
             dets = {k: dict(v) for k, v in self.latest_detections.items()}
             errs = dict(self.channel_errors)
             poll_at = self.latest_poll_at
+            has_snapshot = set(self.latest_snapshots)
         out: dict[int, dict[str, Any]] = {}
         for ch in self.settings.channel_ids:
-            det = dets.get(ch) or {"count": 0, "boxes": [], "inference_ms": 0, "error": errs.get(ch, "")}
+            det = dets.get(ch) or self._empty_detection(poll_at, errs.get(ch, ""))
             audio = self.audio_status.get(ch) or {"state": "stopped", "last_audio_at": "", "last_error": ""}
             out[ch] = {
                 "detection": det,
                 "audio": dict(audio),
-                "has_snapshot": ch in self.latest_snapshots,
+                "has_snapshot": ch in has_snapshot,
                 "last_poll_at": poll_at,
             }
         return out
@@ -544,7 +722,6 @@ class MonitorOrchestrator:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
                 )
                 vad = self.asr.create_vad()
                 self.audio_status[channel_id] = {

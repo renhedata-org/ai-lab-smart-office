@@ -1,11 +1,10 @@
-"""Pure-CPU shared live video hub and NVR historical playback fMP4 streamer."""
+"""Shared live video hub and NVR historical playback fMP4 streamer (NVDEC/NVENC when available)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
-import os
 import re
 import struct
 import time
@@ -14,12 +13,24 @@ from datetime import datetime, timedelta
 from typing import AsyncIterator
 
 from .config import Settings
+from .ffmpeg_hw import acquire_nvenc_session, get_hw_caps, hw_decode_input_args, release_nvenc_session
 from .nvr import NVRClient
 
 logger = logging.getLogger(__name__)
 
 _RTSP_CRED_RE = re.compile(r"rtsp://[^@\s]+@")
 VIDEO_AUDIO_FILTER = "highpass=f=100,lowpass=f=3800,volume=14dB,alimiter=limit=0.95"
+# ffmpeg stderr lines showing NVENC could not open a session (e.g. GeForce concurrent-session cap)
+_NVENC_ERROR_RE = re.compile(r"nvenc|OpenEncodeSession|NV_ENC_ERR", re.IGNORECASE)
+# After an NVENC failure a live channel encodes on CPU for this long before trying NVENC again.
+NVENC_RETRY_AFTER_SEC = 300.0
+
+# A viewer whose queue holds unread data this long is treated as gone (generator never resumed).
+LIVE_SUBSCRIBER_STALL_SEC = 30.0
+# Playback ffmpeg is killed when nobody consumed its output for this long.
+PLAYBACK_CONSUMER_IDLE_SEC = 30.0
+# Playback ffmpeg producing no output for this long is considered stuck.
+PLAYBACK_OUTPUT_IDLE_SEC = 20.0
 
 
 def _redact(text: str) -> str:
@@ -35,9 +46,14 @@ def _build_fmp4_ffmpeg_args(
     maxrate: str,
     bufsize: str,
     with_audio: bool,
+    use_nvenc: bool,
     duration_sec: int | None = None,
 ) -> list[str]:
-    """Build CPU-only FFmpeg args emitting MSE-compatible fMP4 (avc1.42c01f [+ mp4a.40.2])."""
+    """Build FFmpeg args emitting MSE-compatible fMP4 (constrained baseline L3.1 [+ AAC-LC]).
+
+    Camera video is decoded on NVDEC when available; frames return to system memory for the
+    fps/scale filters. `use_nvenc` selects h264_nvenc, otherwise libx264.
+    """
     cmd = [
         "ffmpeg",
         "-hide_banner",
@@ -49,6 +65,7 @@ def _build_fmp4_ffmpeg_args(
         "8000000",
         "-fflags",
         "+genpts+discardcorrupt",
+        *hw_decode_input_args(),
         "-i",
         rtsp_url,
     ]
@@ -58,37 +75,72 @@ def _build_fmp4_ffmpeg_args(
     cmd += [
         "-map",
         "0:v:0",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-tune",
-        "zerolatency",
-        "-profile:v",
-        "baseline",
-        "-level",
-        "3.1",
+        # fps before scale so dropped frames are never scaled
+        "-vf",
+        f"fps={fps},scale={width}:-2",
         "-pix_fmt",
         "yuv420p",
-        "-r",
-        str(fps),
-        "-g",
-        str(fps),
-        "-keyint_min",
-        str(fps),
-        "-sc_threshold",
-        "0",
-        "-vf",
-        f"scale={width}:-2",
-        "-crf",
-        str(crf),
-        "-maxrate",
-        maxrate,
-        "-bufsize",
-        bufsize,
-        "-threads",
-        "2",
     ]
+    if use_nvenc:
+        cmd += [
+            "-c:v",
+            "h264_nvenc",
+            "-gpu",
+            str(get_hw_caps().device_id),
+            "-preset",
+            "p1",
+            "-tune",
+            "ll",
+            "-profile:v",
+            "baseline",
+            "-level",
+            "3.1",
+            "-rc",
+            "vbr",
+            "-cq",
+            str(crf + 2),
+            "-b:v",
+            "0",
+            "-maxrate",
+            maxrate,
+            "-bufsize",
+            bufsize,
+            "-g",
+            str(fps),
+            "-bf",
+            "0",
+            "-zerolatency",
+            "1",
+            "-forced-idr",
+            "1",
+        ]
+    else:
+        cmd += [
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-profile:v",
+            "baseline",
+            "-level",
+            "3.1",
+            "-g",
+            str(fps),
+            "-keyint_min",
+            str(fps),
+            "-sc_threshold",
+            "0",
+            "-crf",
+            str(crf),
+            "-maxrate",
+            maxrate,
+            "-bufsize",
+            bufsize,
+            "-threads",
+            "2",
+        ]
 
     if with_audio:
         cmd += [
@@ -116,6 +168,10 @@ def _build_fmp4_ffmpeg_args(
         "pipe:1",
     ]
     return cmd
+
+
+def _nvenc_failed(stderr_lines: deque[str]) -> bool:
+    return any(_NVENC_ERROR_RE.search(line) for line in stderr_lines)
 
 
 class _IsoBmffFragmentExtractor:
@@ -173,7 +229,10 @@ class _IsoBmffFragmentExtractor:
         return new_init, fragments
 
 
-async def _drain_stderr(stream: asyncio.StreamReader | None, label: str) -> None:
+async def _drain_stderr(
+    stream: asyncio.StreamReader | None, label: str, sink: deque[str] | None = None
+) -> None:
+    """Consume ffmpeg stderr so it never blocks; keep the last lines in `sink` when given."""
     if stream is None:
         return
     try:
@@ -185,6 +244,8 @@ async def _drain_stderr(stream: asyncio.StreamReader | None, label: str) -> None
             # Ignore expected HEVC initial GOP warnings before IDR arrives
             if text and "PPS id out of range" not in text and "Could not find ref" not in text:
                 logger.debug("[%s] ffmpeg: %s", label, text)
+                if sink is not None:
+                    sink.append(text)
     except asyncio.CancelledError:
         pass
     except Exception:
@@ -192,21 +253,31 @@ async def _drain_stderr(stream: asyncio.StreamReader | None, label: str) -> None
 
 
 async def _terminate_process(proc: asyncio.subprocess.Process | None) -> None:
+    """terminate -> wait -> kill. Still kills when the awaiting task is cancelled mid-way."""
     if proc is None or proc.returncode is not None:
         return
     try:
-        proc.terminate()
-    except ProcessLookupError:
-        return
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=2.5)
-    except asyncio.TimeoutError:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.5)
+            return
+        except asyncio.TimeoutError:
+            pass
         try:
             proc.kill()
         except ProcessLookupError:
             return
-        with contextlib.suppress(Exception):
+        with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except asyncio.CancelledError:
+        # SIGTERM alone can leave ffmpeg blocked flushing into a pipe nobody reads
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        raise
 
 
 class SharedLiveChannel:
@@ -226,7 +297,9 @@ class SharedLiveChannel:
         self._worker_task: asyncio.Task[None] | None = None
         self._grace_task: asyncio.Task[None] | None = None
         self._proc: asyncio.subprocess.Process | None = None
+        self._last_take: dict[asyncio.Queue[bytes | None], float] = {}
         self._closed = False
+        self._nvenc_failed_at: float | None = None
 
     async def subscribe(self) -> asyncio.Queue[bytes | None]:
         q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=48)
@@ -242,17 +315,43 @@ class SharedLiveChannel:
                     q.put_nowait(self._last_fragment)
 
             self._subscribers.add(q)
+            self._last_take[q] = time.monotonic()
             if self._worker_task is None or self._worker_task.done():
                 self._worker_task = asyncio.create_task(self._run_loop(), name=self.label)
         return q
 
+    def mark_consumed(self, q: asyncio.Queue[bytes | None]) -> None:
+        if q in self._last_take:
+            self._last_take[q] = time.monotonic()
+
     async def unsubscribe(self, q: asyncio.Queue[bytes | None]) -> None:
         async with self._lock:
             self._subscribers.discard(q)
+            self._last_take.pop(q, None)
             if not self._subscribers and not self._closed:
-                if self._grace_task and not self._grace_task.done():
-                    self._grace_task.cancel()
-                self._grace_task = asyncio.create_task(self._grace_shutdown(), name=f"{self.label}-grace")
+                self._schedule_grace_locked()
+
+    def _schedule_grace_locked(self) -> None:
+        if self._grace_task and not self._grace_task.done():
+            self._grace_task.cancel()
+        self._grace_task = asyncio.create_task(self._grace_shutdown(), name=f"{self.label}-grace")
+
+    def _drop_stalled_locked(self) -> None:
+        """Evict viewers that stopped reading (e.g. HTTP generator suspended and never closed)."""
+        now = time.monotonic()
+        dropped = False
+        for q in list(self._subscribers):
+            if q.empty() or (now - self._last_take.get(q, now)) < LIVE_SUBSCRIBER_STALL_SEC:
+                continue
+            self._subscribers.discard(q)
+            self._last_take.pop(q, None)
+            while not q.empty():
+                q.get_nowait()
+            q.put_nowait(None)
+            dropped = True
+            logger.info("[%s] dropped viewer idle for %.0fs", self.label, LIVE_SUBSCRIBER_STALL_SEC)
+        if dropped and not self._subscribers and not self._closed:
+            self._schedule_grace_locked()
 
     async def _grace_shutdown(self) -> None:
         try:
@@ -274,6 +373,7 @@ class SharedLiveChannel:
                 with contextlib.suppress(asyncio.QueueFull):
                     q.put_nowait(None)
             self._subscribers.clear()
+            self._last_take.clear()
             await self._stop_locked()
 
     async def _stop_locked(self) -> None:
@@ -315,6 +415,11 @@ class SharedLiveChannel:
 
             substream = self.quality != "hd"
             rtsp_url = self.nvr.build_live_rtsp_url(self.channel_id, substream=substream)
+            nvenc_blocked = (
+                self._nvenc_failed_at is not None
+                and (time.monotonic() - self._nvenc_failed_at) < NVENC_RETRY_AFTER_SEC
+            )
+            use_nvenc = not nvenc_blocked and acquire_nvenc_session()
             if self.quality == "hd":
                 cmd = _build_fmp4_ffmpeg_args(
                     rtsp_url,
@@ -324,6 +429,7 @@ class SharedLiveChannel:
                     maxrate="1600k",
                     bufsize="3200k",
                     with_audio=self.with_audio,
+                    use_nvenc=use_nvenc,
                 )
             else:
                 cmd = _build_fmp4_ffmpeg_args(
@@ -334,23 +440,24 @@ class SharedLiveChannel:
                     maxrate="450k",
                     bufsize="900k",
                     with_audio=self.with_audio,
+                    use_nvenc=use_nvenc,
                 )
 
             proc: asyncio.subprocess.Process | None = None
             stderr_task: asyncio.Task[None] | None = None
+            stderr_lines: deque[str] = deque(maxlen=20)
+            produced_output = False
             try:
-                env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
-                    env=env,
                 )
                 async with self._lock:
                     self._proc = proc
 
-                stderr_task = asyncio.create_task(_drain_stderr(proc.stderr, self.label))
+                stderr_task = asyncio.create_task(_drain_stderr(proc.stderr, self.label, stderr_lines))
                 extractor = _IsoBmffFragmentExtractor()
                 assert proc.stdout is not None
 
@@ -358,8 +465,10 @@ class SharedLiveChannel:
                     chunk = await proc.stdout.read(32768)
                     if not chunk:
                         break
+                    produced_output = True
                     new_init, fragments = extractor.feed(chunk)
                     async with self._lock:
+                        self._drop_stalled_locked()
                         if not self._subscribers:
                             break
                         if new_init is not None:
@@ -378,14 +487,25 @@ class SharedLiveChannel:
             except Exception as exc:
                 logger.warning("[%s] stream loop error: %s", self.label, _redact(str(exc)))
             finally:
-                if stderr_task and not stderr_task.done():
-                    stderr_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError, Exception):
-                        await stderr_task
-                async with self._lock:
-                    if self._proc is proc:
-                        self._proc = None
-                await _terminate_process(proc)
+                # No lock here: _stop_locked holds it while awaiting this task
+                if self._proc is proc:
+                    self._proc = None
+                try:
+                    if stderr_task is not None and not produced_output:
+                        # Let ffmpeg's final error lines arrive before deciding about NVENC
+                        await asyncio.wait({stderr_task}, timeout=1.0)
+                finally:
+                    if stderr_task is not None:
+                        stderr_task.cancel()
+                    try:
+                        await _terminate_process(proc)
+                    finally:
+                        if use_nvenc:
+                            release_nvenc_session()
+
+            if use_nvenc and not produced_output and _nvenc_failed(stderr_lines):
+                self._nvenc_failed_at = time.monotonic()
+                logger.warning("[%s] NVENC unavailable (%s); encoding on CPU", self.label, stderr_lines[-1])
 
             async with self._lock:
                 if self._closed or not self._subscribers:
@@ -422,9 +542,11 @@ class LiveStreamHub:
                 item = await queue.get()
                 if item is None:
                     break
+                producer.mark_consumed(queue)
                 yield item
         finally:
-            await producer.unsubscribe(queue)
+            # Shielded so a cancelled request scope cannot skip the unsubscribe
+            await asyncio.shield(producer.unsubscribe(queue))
 
     async def close_all(self) -> None:
         async with self._lock:
@@ -444,8 +566,10 @@ class PlaybackStreamManager:
         self.settings = settings
         self._seg_lock = asyncio.Lock()
         self._seg_cache: dict[tuple[int, str], tuple[float, list[dict]]] = {}
-        self._proc_lock = asyncio.Lock()
+        # Mutated only from the event loop without awaits in between, so no lock is needed
         self._active_procs: deque[asyncio.subprocess.Process] = deque()
+        # Strong references: the loop only keeps weak references to running tasks
+        self._pumps: set[asyncio.Task[None]] = set()
 
     async def get_day_segments(self, channel_id: int, date_str: str) -> dict:
         tz = self.settings.tz
@@ -520,19 +644,20 @@ class PlaybackStreamManager:
         effective_dur = max(10, min(duration_sec, int((end_local - start_local).total_seconds())))
         rtsp_url = self.nvr.build_playback_rtsp_url(channel_id, start_local, end_local)
 
-        if quality == "hd":
-            cmd = _build_fmp4_ffmpeg_args(
-                rtsp_url,
-                width=1280,
-                fps=18,
-                crf=23,
-                maxrate="2000k",
-                bufsize="4000k",
-                with_audio=with_audio,
-                duration_sec=effective_dur,
-            )
-        else:
-            cmd = _build_fmp4_ffmpeg_args(
+        def build_cmd(use_nvenc: bool) -> list[str]:
+            if quality == "hd":
+                return _build_fmp4_ffmpeg_args(
+                    rtsp_url,
+                    width=1280,
+                    fps=18,
+                    crf=23,
+                    maxrate="2000k",
+                    bufsize="4000k",
+                    with_audio=with_audio,
+                    use_nvenc=use_nvenc,
+                    duration_sec=effective_dur,
+                )
+            return _build_fmp4_ffmpeg_args(
                 rtsp_url,
                 width=960,
                 fps=18,
@@ -540,67 +665,124 @@ class PlaybackStreamManager:
                 maxrate="1200k",
                 bufsize="2400k",
                 with_audio=with_audio,
+                use_nvenc=use_nvenc,
                 duration_sec=effective_dur,
             )
 
-        evict_proc: asyncio.subprocess.Process | None = None
-        proc: asyncio.subprocess.Process | None = None
-        stderr_task: asyncio.Task[None] | None = None
-
-        env = {**os.environ, "CUDA_VISIBLE_DEVICES": ""}
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-
-        async with self._proc_lock:
-            while len(self._active_procs) >= self.MAX_CONCURRENT_STREAMS:
-                old = self._active_procs.popleft()
-                if old.returncode is None:
-                    evict_proc = old
-                    break
-            self._active_procs.append(proc)
-
-        if evict_proc is not None:
-            await _terminate_process(evict_proc)
-
-        stderr_task = asyncio.create_task(
-            _drain_stderr(proc.stderr, f"playback-D{channel_id}")
-        )
-
+        label = f"playback-D{channel_id}"
+        use_nvenc = acquire_nvenc_session()
+        pump, queue, stderr_lines = await self._start_playback(build_cmd(use_nvenc), label, use_nvenc)
+        yielded_any = False
         try:
-            assert proc.stdout is not None
-            idle_ticks = 0
             while True:
                 if is_disconnected is not None and await is_disconnected():
                     break
                 try:
-                    chunk = await asyncio.wait_for(proc.stdout.read(32768), timeout=2.0)
+                    chunk = await asyncio.wait_for(queue.get(), timeout=2.0)
                 except asyncio.TimeoutError:
-                    idle_ticks += 1
-                    if idle_ticks >= 10:
-                        break
-                    continue
-                if not chunk:
+                    if not (pump.done() and queue.empty()):
+                        continue
+                    chunk = None
+                if chunk is None:
+                    if use_nvenc and not yielded_any and _nvenc_failed(stderr_lines):
+                        # NVENC refused the session (e.g. concurrent-session cap): retry once on CPU
+                        logger.warning("[%s] NVENC unavailable (%s); retrying with libx264", label, stderr_lines[-1])
+                        use_nvenc = False
+                        pump, queue, stderr_lines = await self._start_playback(build_cmd(False), label, False)
+                        continue
                     break
-                idle_ticks = 0
+                yielded_any = True
                 yield chunk
         finally:
-            if stderr_task and not stderr_task.done():
+            pump.cancel()
+
+    async def _start_playback(
+        self, cmd: list[str], label: str, use_nvenc: bool
+    ) -> tuple[asyncio.Task[None], asyncio.Queue[bytes | None], deque[str]]:
+        """Spawn a playback ffmpeg owned by a pump task; evicts the oldest stream beyond the cap."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except BaseException:
+            if use_nvenc:
+                release_nvenc_session()
+            raise
+
+        evict_proc: asyncio.subprocess.Process | None = None
+        while len(self._active_procs) >= self.MAX_CONCURRENT_STREAMS:
+            old = self._active_procs.popleft()
+            if old.returncode is None:
+                evict_proc = old
+                break
+        self._active_procs.append(proc)
+
+        # The pump task owns the ffmpeg process independently of the HTTP generator, so the process
+        # is reaped even if the HTTP layer abandons the generator without resuming or closing it.
+        queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=8)
+        stderr_lines: deque[str] = deque(maxlen=20)
+        pump = asyncio.create_task(
+            self._pump_playback(proc, queue, label, stderr_lines, use_nvenc),
+            name=label,
+        )
+        self._pumps.add(pump)
+        pump.add_done_callback(self._pumps.discard)
+        if evict_proc is not None:
+            # Its own pump sees EOF and releases its resources
+            await _terminate_process(evict_proc)
+        return pump, queue, stderr_lines
+
+    async def _pump_playback(
+        self,
+        proc: asyncio.subprocess.Process,
+        queue: asyncio.Queue[bytes | None],
+        label: str,
+        stderr_lines: deque[str],
+        use_nvenc: bool,
+    ) -> None:
+        stderr_task = asyncio.create_task(_drain_stderr(proc.stderr, label, stderr_lines))
+        try:
+            assert proc.stdout is not None
+            while True:
+                try:
+                    chunk = await asyncio.wait_for(
+                        proc.stdout.read(32768), timeout=PLAYBACK_OUTPUT_IDLE_SEC
+                    )
+                except asyncio.TimeoutError:
+                    logger.info("[%s] no ffmpeg output for %.0fs; stopping", label, PLAYBACK_OUTPUT_IDLE_SEC)
+                    break
+                if not chunk:
+                    break
+                try:
+                    await asyncio.wait_for(queue.put(chunk), timeout=PLAYBACK_CONSUMER_IDLE_SEC)
+                except asyncio.TimeoutError:
+                    logger.info("[%s] output unread for %.0fs; killing ffmpeg", label, PLAYBACK_CONSUMER_IDLE_SEC)
+                    break
+        except asyncio.CancelledError:
+            pass  # consumer went away
+        except Exception as exc:
+            logger.warning("[%s] playback pump error: %s", label, _redact(str(exc)))
+        finally:
+            with contextlib.suppress(ValueError):
+                self._active_procs.remove(proc)
+            try:
+                await _terminate_process(proc)
+                # Collect ffmpeg's final error lines (used to detect NVENC failures)
+                await asyncio.wait({stderr_task}, timeout=1.0)
+            finally:
                 stderr_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await stderr_task
-            async with self._proc_lock:
-                with contextlib.suppress(ValueError):
-                    self._active_procs.remove(proc)
-            await _terminate_process(proc)
+                if use_nvenc:
+                    release_nvenc_session()
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(None)
 
     async def close_all(self) -> None:
-        async with self._proc_lock:
-            procs = list(self._active_procs)
-            self._active_procs.clear()
+        for pump in list(self._pumps):
+            pump.cancel()
+        procs = list(self._active_procs)
+        self._active_procs.clear()
         for p in procs:
             await _terminate_process(p)

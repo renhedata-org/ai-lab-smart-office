@@ -1,5 +1,5 @@
-import { Camera, Expand, History, Radio, Save, Users, Volume2 } from "lucide-react";
-import { useEffect, useMemo, useState } from "react";
+import { Camera, Expand, History, Radio, Save, SlidersHorizontal, Users, Volume2 } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { LineChart, type LineChartSeries } from "@/components/charts/line-chart";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { AnimatedNumber } from "@/components/motion/animated-number";
@@ -20,97 +20,138 @@ import { Input } from "@/components/motion/input";
 import { Switch } from "@/components/motion/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { ChannelVideoStudio } from "@/components/office/channel-video-studio";
+import { DetectionBoxesOverlay } from "@/components/office/detection-overlay";
 import { Fmp4VideoPlayer } from "@/components/office/fmp4-video-player";
+import { IgnoreZoneEditor } from "@/components/office/ignore-zone-editor";
 import {
   api,
   formatTimeShort,
   type ChannelItem,
   type DashboardData,
-  type DetectionBox,
+  type OccupancySample,
 } from "@/lib/api";
+
+/** Each live tile is an MSE decoder plus a server-side transcode; keep the wall bounded. */
+const MAX_LIVE_PLAYERS = 4;
+const CHART_MAX_POINTS = 80;
+
+type ZonePerson = { person_id: number; name: string };
+type ToastFn = (title: string, status?: "info" | "success" | "error") => void;
+
+const NO_ZONE_PERSONS: ZonePerson[] = [];
+const NO_LIVE_IDS: number[] = [];
 
 interface OverviewPanelProps {
   dashboard: DashboardData;
-  snapshotNonce: number;
-  onReload: () => Promise<void>;
+  onChannelUpdated: (channel: ChannelItem) => void;
   onJumpToPlayback: (channelId: number) => void;
-  onToast: (title: string, status?: "info" | "success" | "error") => void;
+  onToast: ToastFn;
 }
 
-function BoxesSvg({ boxes, visible }: { boxes: DetectionBox[]; visible: boolean }) {
-  if (!visible || !boxes.length) return null;
+function snapshotUrl(channel: ChannelItem): string {
+  // Cache-bust per detection sample so unchanged channels keep their decoded image.
+  return `/api/channels/${channel.channel_id}/snapshot.jpg?t=${encodeURIComponent(channel.sampled_at || "0")}`;
+}
+
+const formatPeople = (v: number) => `${Math.round(v)} 人`;
+const formatTickInt = (v: number) => `${Math.round(v)}`;
+
+const OccupancyTrend = memo(function OccupancyTrend({ history }: { history: OccupancySample[] }) {
+  const last = history[history.length - 1];
+  // Keyed on the tail sample: identical data keeps the same series/categories
+  // identities so the chart's springs do not restart.
+  const chartData = useMemo(() => {
+    const step = history.length > CHART_MAX_POINTS ? Math.ceil(history.length / CHART_MAX_POINTS) : 1;
+    const sampled = history.filter((_, idx) => idx % step === 0 || idx === history.length - 1);
+    const categories = sampled.map((s) => formatTimeShort(s.sampled_at));
+    const series: LineChartSeries[] = [
+      {
+        id: "total",
+        name: "在岗总人数",
+        color: "var(--primary)",
+        values: sampled.map((s) => s.total_count),
+      },
+    ];
+    return { categories, series };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [history.length, last?.id, last?.total_count]);
+
+  if (chartData.categories.length === 0) {
+    return (
+      <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-border text-sm text-muted-foreground">
+        当日暂无人数采样记录
+      </div>
+    );
+  }
   return (
-    <svg
-      className="pointer-events-none absolute inset-0 h-full w-full"
-      viewBox="0 0 1000 1000"
-      preserveAspectRatio="none"
-    >
-      {boxes.map((b, idx) => {
-        const x = Math.round(b.x1 * 1000);
-        const y = Math.round(b.y1 * 1000);
-        const w = Math.max(6, Math.round((b.x2 - b.x1) * 1000));
-        const h = Math.max(6, Math.round((b.y2 - b.y1) * 1000));
-        const confStr = `${Math.round((b.conf || 0) * 100)}%`;
-        const label = b.person_name ? `${b.person_name} ${confStr}` : confStr;
-        const pillW = Math.max(56, Math.min(260, label.length * 14 + 18));
-        return (
-          <g key={idx}>
-            <rect
-              x={x}
-              y={y}
-              width={w}
-              height={h}
-              fill="rgba(16, 185, 129, 0.14)"
-              stroke="#10b981"
-              strokeWidth={4}
-              rx={6}
-            />
-            <rect x={x} y={Math.max(0, y - 26)} width={pillW} height={24} fill="#10b981" rx={4} />
-            <text
-              x={x + 7}
-              y={Math.max(17, y - 8)}
-              fill="#051b11"
-              fontSize={16}
-              fontWeight={700}
-            >
-              {label}
-            </text>
-          </g>
-        );
-      })}
-    </svg>
+    <LineChart
+      series={chartData.series}
+      categories={chartData.categories}
+      variant="area"
+      curve="monotone"
+      label="今日办公室在岗人数趋势"
+      formatValue={formatPeople}
+      formatTick={formatTickInt}
+    />
   );
+});
+
+interface ChannelCardProps {
+  channel: ChannelItem;
+  showBoxes: boolean;
+  /** The wall is in live-video mode. */
+  liveMode: boolean;
+  /** This card holds one of the bounded live player slots. */
+  liveActive: boolean;
+  zonePersons: ZonePerson[];
+  onOpenModal: (channelId: number) => void;
+  onVisibleChange: (channelId: number, visible: boolean) => void;
+  onJumpToPlayback: (channelId: number) => void;
+  onChannelUpdated: (channel: ChannelItem) => void;
+  onToast: ToastFn;
 }
 
-function ChannelCard({
+const ChannelCard = memo(function ChannelCard({
   channel,
-  snapshotNonce,
   showBoxes,
-  useLiveVideo,
+  liveMode,
+  liveActive,
   zonePersons,
   onOpenModal,
+  onVisibleChange,
   onJumpToPlayback,
-  onReload,
+  onChannelUpdated,
   onToast,
-}: {
-  channel: ChannelItem;
-  snapshotNonce: number;
-  showBoxes: boolean;
-  useLiveVideo: boolean;
-  zonePersons: Array<{ person_id: number; name: string }>;
-  onOpenModal: (ch: ChannelItem) => void;
-  onJumpToPlayback: (channelId: number) => void;
-  onReload: () => Promise<void>;
-  onToast: (title: string, status?: "info" | "success" | "error") => void;
-}) {
+}: ChannelCardProps) {
+  const mediaRef = useRef<HTMLDivElement | null>(null);
   const [name, setName] = useState(channel.name);
   const [zone, setZone] = useState(channel.zone);
   const [saving, setSaving] = useState(false);
+  const channelId = channel.channel_id;
 
   useEffect(() => {
     setName(channel.name);
     setZone(channel.zone);
   }, [channel.name, channel.zone]);
+
+  // Live slots go to cards that are actually on screen. A card claims a slot
+  // once a quarter of it is visible and releases it only when fully hidden.
+  useEffect(() => {
+    const el = mediaRef.current;
+    if (!el) return;
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry.isIntersecting) onVisibleChange(channelId, false);
+        else if (entry.intersectionRatio >= 0.25) onVisibleChange(channelId, true);
+      },
+      { threshold: [0, 0.25] },
+    );
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      onVisibleChange(channelId, false);
+    };
+  }, [channelId, onVisibleChange]);
 
   const audioBadge =
     channel.audio_state === "listening"
@@ -122,12 +163,12 @@ function ChannelCard({
   const handleSaveMeta = async () => {
     setSaving(true);
     try {
-      await api.patchChannel(channel.channel_id, {
+      const updated = await api.patchChannel(channelId, {
         name: name.trim() || channel.name,
         zone: zone.trim() || channel.zone,
       });
-      await onReload();
-      onToast(`通道 D${channel.channel_id} 已保存`, "success");
+      onChannelUpdated(updated);
+      onToast(`通道 D${channelId} 已保存`, "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "保存失败", "error");
     } finally {
@@ -137,56 +178,74 @@ function ChannelCard({
 
   const handleToggle = async (field: "count_enabled" | "audio_enabled", val: boolean) => {
     try {
-      await api.patchChannel(channel.channel_id, { [field]: val });
-      await onReload();
-      onToast(`通道 D${channel.channel_id} 配置已更新`, "success");
+      const updated = await api.patchChannel(channelId, { [field]: val });
+      onChannelUpdated(updated);
+      onToast(`通道 D${channelId} 配置已更新`, "success");
     } catch (err) {
       onToast(err instanceof Error ? err.message : "更新失败", "error");
     }
   };
 
+  const snapSrc = snapshotUrl(channel);
+  const ignoredCount = channel.ignored_boxes?.length ?? 0;
+
   return (
     <Card size="compact" className="overflow-hidden border-border bg-card">
       <div
+        ref={mediaRef}
         role="button"
         tabIndex={0}
-        onClick={() => onOpenModal(channel)}
+        aria-label={`打开通道 D${channelId} ${channel.name} 详情`}
+        onClick={() => onOpenModal(channelId)}
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
-            onOpenModal(channel);
+            onOpenModal(channelId);
           }
         }}
         className="group relative aspect-video w-full cursor-pointer overflow-hidden bg-black/80"
       >
-        {useLiveVideo ? (
+        {liveActive ? (
           <Fmp4VideoPlayer
-            src={`/api/channels/${channel.channel_id}/live.mp4?quality=grid&audio=0`}
+            src={`/api/channels/${channelId}/live.mp4?quality=grid&audio=0`}
             mode="live"
             hasAudio={false}
             muted
-            poster={`/api/channels/${channel.channel_id}/snapshot.jpg?t=${snapshotNonce}`}
+            poster={snapSrc}
             className="h-full w-full"
             videoClassName="object-cover"
           />
         ) : (
           <img
-            src={`/api/channels/${channel.channel_id}/snapshot.jpg?t=${snapshotNonce}`}
+            src={snapSrc}
             alt={channel.name}
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
             loading="lazy"
+            decoding="async"
           />
         )}
-        <BoxesSvg boxes={channel.boxes} visible={showBoxes} />
+        <DetectionBoxesOverlay
+          boxes={channel.boxes}
+          ignoredBoxes={channel.ignored_boxes}
+          visible={showBoxes}
+        />
         <div className="absolute top-2 left-2 flex items-center gap-1.5">
           <span className="flex items-center gap-1 rounded-md bg-black/75 px-2 py-0.5 text-xs font-semibold text-white">
-            {useLiveVideo && <span className="size-1.5 animate-pulse rounded-full bg-emerald-400" />}
-            D{channel.channel_id}
-            {useLiveVideo ? " LIVE" : ""}
+            {liveActive && <span className="size-1.5 animate-pulse rounded-full bg-emerald-400" />}
+            D{channelId}
+            {liveActive ? " LIVE" : ""}
           </span>
+          {liveMode && !liveActive && (
+            <span className="rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] text-white/80">
+              抓图（最多 {MAX_LIVE_PLAYERS} 路同时直播）
+            </span>
+          )}
         </div>
         <div className="absolute top-2 right-2 flex items-center gap-1.5">
-          <span className="rounded-full border border-primary/50 bg-black/80 px-2.5 py-0.5 text-xs font-semibold text-white">
+          <span
+            title={`本帧 ${channel.raw_count ?? channel.count} 人${ignoredCount ? ` · 屏蔽 ${ignoredCount} 个` : ""}`}
+            className="rounded-full border border-primary/50 bg-black/80 px-2.5 py-0.5 text-xs font-semibold text-white"
+          >
             {channel.count} 人{channel.count_enabled ? "" : " (未计入)"}
           </span>
         </div>
@@ -198,14 +257,14 @@ function ChannelCard({
       <CardContent className="space-y-3 pt-1">
         <div className="flex items-center gap-1.5">
           <Input
-            aria-label={`通道 D${channel.channel_id} 名称`}
+            aria-label={`通道 D${channelId} 名称`}
             value={name}
             onChange={setName}
             className="min-w-0 flex-1"
             classNames={{ field: "h-8 rounded-lg px-2.5 text-xs" }}
           />
           <Input
-            aria-label={`通道 D${channel.channel_id} 区域`}
+            aria-label={`通道 D${channelId} 区域`}
             value={zone}
             onChange={setZone}
             className="w-20 shrink-0"
@@ -229,7 +288,7 @@ function ChannelCard({
             <Switch
               checked={channel.count_enabled}
               onCheckedChange={(v) => handleToggle("count_enabled", v)}
-              ariaLabel={`D${channel.channel_id} 计入人数`}
+              ariaLabel={`D${channelId} 计入人数`}
               className="scale-75 origin-left"
             />
             <span>计入人数</span>
@@ -238,7 +297,7 @@ function ChannelCard({
             <Switch
               checked={channel.audio_enabled}
               onCheckedChange={(v) => handleToggle("audio_enabled", v)}
-              ariaLabel={`D${channel.channel_id} 语音与录音`}
+              ariaLabel={`D${channelId} 语音与录音`}
               className="scale-75 origin-left"
             />
             <span>拾音录音</span>
@@ -247,7 +306,7 @@ function ChannelCard({
             type="button"
             variant="ghost"
             size="sm"
-            onClick={() => onJumpToPlayback(channel.channel_id)}
+            onClick={() => onJumpToPlayback(channelId)}
             className="h-6 rounded-md px-2 text-[11px]"
           >
             <History className="size-3" />
@@ -275,41 +334,49 @@ function ChannelCard({
       </CardContent>
     </Card>
   );
-}
+});
 
 export function OverviewPanel({
   dashboard,
-  snapshotNonce,
-  onReload,
+  onChannelUpdated,
   onJumpToPlayback,
   onToast,
 }: OverviewPanelProps) {
   const [showBoxes, setShowBoxes] = useState(true);
-  const [viewMode, setViewMode] = useState<"video" | "snapshot">("video");
-  const [modalChannel, setModalChannel] = useState<ChannelItem | null>(null);
+  // Snapshots by default: every live tile costs a browser decoder and a server transcode.
+  const [viewMode, setViewMode] = useState<"video" | "snapshot">("snapshot");
+  const [modalChannelId, setModalChannelId] = useState<number | null>(null);
+  const [modalTab, setModalTab] = useState<"video" | "counting">("video");
   const [modalLiveTick, setModalLiveTick] = useState(0);
+  const [visibleIds, setVisibleIds] = useState<number[]>([]);
 
-  const chartData = useMemo(() => {
-    const history = dashboard.occupancy_history || [];
-    // Downsample evenly if > 80 points so x-axis remains crisp
-    const step = history.length > 80 ? Math.ceil(history.length / 80) : 1;
-    const sampled = history.filter((_, idx) => idx % step === 0 || idx === history.length - 1);
-    const categories = sampled.map((s) => formatTimeShort(s.sampled_at));
-    const series: LineChartSeries[] = [
-      {
-        id: "total",
-        name: "在岗总人数",
-        color: "var(--primary)",
-        values: sampled.map((s) => s.total_count),
-      },
-    ];
-    return { categories, series };
-  }, [dashboard.occupancy_history]);
+  const handleVisibleChange = useCallback((channelId: number, visible: boolean) => {
+    setVisibleIds((prev) => {
+      const has = prev.includes(channelId);
+      if (has === visible) return prev;
+      return visible ? [...prev, channelId] : prev.filter((id) => id !== channelId);
+    });
+  }, []);
 
-  const activeModalChannel = useMemo(() => {
-    if (!modalChannel) return null;
-    return dashboard.channels.find((c) => c.channel_id === modalChannel.channel_id) ?? modalChannel;
-  }, [dashboard.channels, modalChannel]);
+  const handleOpenModal = useCallback((channelId: number) => {
+    setModalChannelId(channelId);
+    setModalTab("video");
+    setModalLiveTick(Date.now());
+  }, []);
+
+  const activeModalChannel =
+    modalChannelId === null
+      ? null
+      : (dashboard.channels.find((c) => c.channel_id === modalChannelId) ?? null);
+
+  // The detail modal plays its own stream, so the wall releases every slot while it is open.
+  const liveIds = useMemo(() => {
+    if (viewMode !== "video" || modalChannelId !== null) return NO_LIVE_IDS;
+    return dashboard.channels
+      .filter((c) => visibleIds.includes(c.channel_id))
+      .slice(0, MAX_LIVE_PLAYERS)
+      .map((c) => c.channel_id);
+  }, [viewMode, modalChannelId, dashboard.channels, visibleIds]);
 
   return (
     <div className="space-y-6 p-4 md:p-6">
@@ -397,21 +464,7 @@ export function OverviewPanel({
           </CardAction>
         </CardHeader>
         <CardContent>
-          {chartData.categories.length > 0 ? (
-            <LineChart
-              series={chartData.series}
-              categories={chartData.categories}
-              variant="area"
-              curve="monotone"
-              label="今日办公室在岗人数趋势"
-              formatValue={(v) => `${Math.round(v)} 人`}
-              formatTick={(v) => `${Math.round(v)}`}
-            />
-          ) : (
-            <div className="flex h-44 items-center justify-center rounded-xl border border-dashed border-border text-sm text-muted-foreground">
-              当日暂无人数采样记录
-            </div>
-          )}
+          <OccupancyTrend history={dashboard.occupancy_history || []} />
         </CardContent>
       </Card>
 
@@ -421,23 +474,23 @@ export function OverviewPanel({
           <div>
             <h2 className="text-base font-semibold">8 路监控通道状态与实时画面</h2>
             <span className="text-xs text-muted-foreground">
-              点击画面可打开高清实时流或历史回溯；关闭重复视角镜头的「计入人数」可避免重复统计
+              点击画面可打开高清实时流、历史回溯与计数设置（屏蔽区域 / 置信度）；关闭重复视角镜头的「计入人数」可避免重复统计
             </span>
           </div>
 
           <Tabs
             value={viewMode}
-            onValueChange={(v) => setViewMode(v === "snapshot" ? "snapshot" : "video")}
+            onValueChange={(v) => setViewMode(v === "video" ? "video" : "snapshot")}
             variant="segment"
           >
             <TabsList className="h-8">
-              <TabsTrigger value="video" className="text-xs">
-                <Radio className="size-3.5" />
-                实时视频
-              </TabsTrigger>
               <TabsTrigger value="snapshot" className="text-xs">
                 <Camera className="size-3.5" />
                 定时抓图
+              </TabsTrigger>
+              <TabsTrigger value="video" className="text-xs">
+                <Radio className="size-3.5" />
+                实时视频
               </TabsTrigger>
             </TabsList>
           </Tabs>
@@ -447,30 +500,28 @@ export function OverviewPanel({
             <ChannelCard
               key={ch.channel_id}
               channel={ch}
-              snapshotNonce={snapshotNonce}
               showBoxes={showBoxes}
-              useLiveVideo={viewMode === "video" && activeModalChannel === null}
-              zonePersons={dashboard.zone_presence?.[String(ch.channel_id)] ?? []}
-              onOpenModal={(item) => {
-                setModalChannel(item);
-                setModalLiveTick(Date.now());
-              }}
+              liveMode={viewMode === "video"}
+              liveActive={liveIds.includes(ch.channel_id)}
+              zonePersons={dashboard.zone_presence?.[String(ch.channel_id)] ?? NO_ZONE_PERSONS}
+              onOpenModal={handleOpenModal}
+              onVisibleChange={handleVisibleChange}
               onJumpToPlayback={onJumpToPlayback}
-              onReload={onReload}
+              onChannelUpdated={onChannelUpdated}
               onToast={onToast}
             />
           ))}
         </div>
       </section>
 
-      {/* Enlarged Live / Historical Playback Modal */}
+      {/* Enlarged Live / Historical Playback / Counting Settings Modal */}
       <CenterMorphModal
         open={activeModalChannel !== null}
         onOpenChange={(open) => {
-          if (!open) setModalChannel(null);
+          if (!open) setModalChannelId(null);
         }}
       >
-        <CenterMorphModalContent ariaLabel="通道视频直播与历史回溯" className="max-w-5xl">
+        <CenterMorphModalContent ariaLabel="通道视频直播、历史回溯与计数设置" className="max-w-5xl">
           {activeModalChannel && (
             <div className="space-y-3 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2 pr-10">
@@ -479,18 +530,46 @@ export function OverviewPanel({
                     D{activeModalChannel.channel_id} · {activeModalChannel.name} ({activeModalChannel.zone})
                   </h3>
                   <p className="text-xs text-muted-foreground">
-                    当前识别 {activeModalChannel.count} 人 · 检测耗时 {activeModalChannel.inference_ms || 0} ms
+                    当前识别 {activeModalChannel.count} 人（本帧 {activeModalChannel.raw_count ?? activeModalChannel.count} 人
+                    {activeModalChannel.ignored_boxes?.length
+                      ? `，屏蔽 ${activeModalChannel.ignored_boxes.length} 个`
+                      : ""}
+                    ）· 检测耗时 {activeModalChannel.inference_ms || 0} ms
                   </p>
                 </div>
+                <Tabs
+                  value={modalTab}
+                  onValueChange={(v) => setModalTab(v === "counting" ? "counting" : "video")}
+                  variant="segment"
+                >
+                  <TabsList className="h-8">
+                    <TabsTrigger value="video" className="text-xs">
+                      <Radio className="size-3.5" />
+                      视频画面
+                    </TabsTrigger>
+                    <TabsTrigger value="counting" className="text-xs">
+                      <SlidersHorizontal className="size-3.5" />
+                      计数设置
+                    </TabsTrigger>
+                  </TabsList>
+                </Tabs>
               </div>
-              <ChannelVideoStudio
-                channel={activeModalChannel}
-                defaultDate={dashboard.date}
-                initialMode="live"
-                showBoxes={showBoxes}
-                posterUrl={`/api/channels/${activeModalChannel.channel_id}/snapshot.jpg?live=1&t=${modalLiveTick}`}
-                onToast={onToast}
-              />
+              {modalTab === "video" ? (
+                <ChannelVideoStudio
+                  channel={activeModalChannel}
+                  defaultDate={dashboard.date}
+                  initialMode="live"
+                  showBoxes={showBoxes}
+                  posterUrl={`/api/channels/${activeModalChannel.channel_id}/snapshot.jpg?live=1&t=${modalLiveTick}`}
+                  onToast={onToast}
+                />
+              ) : (
+                <IgnoreZoneEditor
+                  channel={activeModalChannel}
+                  onSaved={onChannelUpdated}
+                  onToast={onToast}
+                />
+              )}
             </div>
           )}
         </CenterMorphModalContent>

@@ -11,12 +11,13 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button, ButtonLink } from "@/components/motion/button/base";
 import { Input } from "@/components/motion/input";
 import { InlineSlider } from "@/components/motion/range-slider-inline";
 import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
+import { DetectionBoxesOverlay } from "@/components/office/detection-overlay";
 import {
   Fmp4VideoPlayer,
   type VideoPlayerStatus,
@@ -28,58 +29,78 @@ import {
   formatSecOfDay,
   parseHhmmssToSec,
   type ChannelItem,
-  type DetectionBox,
   type NvrRecordingsResponse,
+  type NvrSegmentItem,
   type TranscriptMarkerItem,
 } from "@/lib/api";
 
 const CHUNK_DURATION_SEC = 600;
 const HOUR_TICKS = [0, 4, 8, 12, 16, 20, 24];
 
-function BoxesOverlay({ boxes, visible }: { boxes?: DetectionBox[]; visible?: boolean }) {
-  if (!visible || !boxes?.length) return null;
+const NO_SEGMENTS: NvrSegmentItem[] = [];
+const NO_MARKERS: TranscriptMarkerItem[] = [];
+
+/**
+ * Static layers of the 24h timeline (recorded spans, future mask, speech
+ * markers). Memoized so the per-second playhead update leaves them alone.
+ */
+const TimelineMarks = memo(function TimelineMarks({
+  segments,
+  markers,
+  nowSec,
+  onSeekMarker,
+}: {
+  segments: NvrSegmentItem[];
+  markers: TranscriptMarkerItem[];
+  /** Seconds of the day already elapsed when browsing today, otherwise null. */
+  nowSec: number | null;
+  onSeekMarker: (startSec: number) => void;
+}) {
   return (
-    <svg
-      className="pointer-events-none absolute inset-0 h-full w-full"
-      viewBox="0 0 1000 1000"
-      preserveAspectRatio="none"
-    >
-      {boxes.map((b, idx) => {
-        const x = Math.round(b.x1 * 1000);
-        const y = Math.round(b.y1 * 1000);
-        const w = Math.max(6, Math.round((b.x2 - b.x1) * 1000));
-        const h = Math.max(6, Math.round((b.y2 - b.y1) * 1000));
-        const confStr = `${Math.round((b.conf || 0) * 100)}%`;
-        const label = b.person_name ? `${b.person_name} ${confStr}` : confStr;
-        const pillW = Math.max(52, Math.min(240, label.length * 13 + 16));
+    <>
+      {/* Recorded video segments */}
+      {segments.map((seg, i) => {
+        const leftPct = (seg.start_sec / 86400) * 100;
+        const widthPct = Math.max(0.4, ((seg.end_sec - seg.start_sec) / 86400) * 100);
         return (
-          <g key={idx}>
-            <rect
-              x={x}
-              y={y}
-              width={w}
-              height={h}
-              fill="rgba(16, 185, 129, 0.14)"
-              stroke="#10b981"
-              strokeWidth={3.5}
-              rx={6}
-            />
-            <rect x={x} y={Math.max(0, y - 24)} width={pillW} height={22} fill="#10b981" rx={4} />
-            <text
-              x={x + 6}
-              y={Math.max(16, y - 7)}
-              fill="#051b11"
-              fontSize={15}
-              fontWeight={700}
-            >
-              {label}
-            </text>
-          </g>
+          <div
+            key={i}
+            title={`录像 ${formatSecOfDay(seg.start_sec)} - ${formatSecOfDay(seg.end_sec)} (${formatBytes(seg.size_bytes)})`}
+            style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+            className="absolute inset-y-1.5 rounded-xs bg-emerald-500/45 transition-colors hover:bg-emerald-500/65"
+          />
         );
       })}
-    </svg>
+
+      {/* Future / unrecorded mask for today */}
+      {nowSec !== null && nowSec < 86400 && (
+        <div
+          style={{
+            left: `${(nowSec / 86400) * 100}%`,
+            width: `${((86400 - nowSec) / 86400) * 100}%`,
+          }}
+          className="pointer-events-none absolute inset-y-0 bg-muted/40"
+        />
+      )}
+
+      {/* Transcript speech markers */}
+      {markers.map((m) => (
+        <button
+          key={m.id}
+          type="button"
+          title={`${formatSecOfDay(m.start_sec)}：${m.text}`}
+          aria-label={`跳转到 ${formatSecOfDay(m.start_sec)} 的对话`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onSeekMarker(m.start_sec);
+          }}
+          style={{ left: `${(m.start_sec / 86400) * 100}%` }}
+          className="absolute top-1 z-10 h-3 w-1.5 -translate-x-1/2 rounded-full bg-amber-400 shadow transition-transform hover:scale-150"
+        />
+      ))}
+    </>
   );
-}
+});
 
 interface ChannelVideoStudioProps {
   channel: ChannelItem;
@@ -124,6 +145,9 @@ export function ChannelVideoStudio({
     jumpRequest ? Math.max(0, jumpRequest.sec) : 0,
   );
   const [videoOffsetSec, setVideoOffsetSec] = useState(0);
+  // The <video> fires timeupdate ~4x/s; only whole-second changes re-render.
+  const videoOffsetRef = useRef(videoOffsetSec);
+  videoOffsetRef.current = videoOffsetSec;
   const [sliderDraftSec, setSliderDraftSec] = useState(committedStartSec);
   const [playbackPaused, setPlaybackPaused] = useState(false);
   const [jumpInput, setJumpInput] = useState(() => formatSecOfDay(committedStartSec));
@@ -241,6 +265,12 @@ export function ChannelVideoStudio({
     [maxDaySec],
   );
 
+  const commitSeekRef = useRef(commitSeek);
+  commitSeekRef.current = commitSeek;
+  const handleSeekMarker = useCallback((startSec: number) => {
+    commitSeekRef.current(Math.max(0, startSec - 5));
+  }, []);
+
   const handleSliderChange = (nextVal: number) => {
     lastDragAtRef.current = Date.now();
     const clamped = Math.max(0, Math.min(maxDaySec, Math.round(nextVal)));
@@ -302,8 +332,9 @@ export function ChannelVideoStudio({
     return `/api/channels/${channel.channel_id}/playback/clip.mp4?start=${encodeURIComponent(startIso)}&duration=30&quality=${quality}`;
   }, [channel.channel_id, playbackDate, currentWallSec, quality]);
 
-  const segments = recData?.segments ?? [];
-  const markers: TranscriptMarkerItem[] = recData?.transcript_markers ?? [];
+  const segments = recData?.segments ?? NO_SEGMENTS;
+  const markers = recData?.transcript_markers ?? NO_MARKERS;
+  const timelineNowSec = recData?.is_today ? recData.now_sec : null;
 
   return (
     <div className="space-y-3">
@@ -341,6 +372,9 @@ export function ChannelVideoStudio({
                   : "loading"
             }
             size="sm"
+            // Keyed on the state, not the text: the per-second clock updates in
+            // place instead of replaying the roll animation every second.
+            contentKey={mode === "live" ? `live-${playerStatus}` : playbackPaused ? "paused" : `pb-${playerStatus}`}
           >
             {mode === "live"
               ? playerStatus === "playing"
@@ -422,7 +456,12 @@ export function ChannelVideoStudio({
             videoClassName="object-contain"
             onStatusChange={setPlayerStatus}
             onTimeUpdate={(sec) => {
-              if (mode === "playback") setVideoOffsetSec(sec);
+              if (mode !== "playback") return;
+              const whole = Math.floor(sec);
+              if (whole !== videoOffsetRef.current) {
+                videoOffsetRef.current = whole;
+                setVideoOffsetSec(whole);
+              }
             }}
             onEnded={() => {
               if (mode === "playback") {
@@ -435,7 +474,13 @@ export function ChannelVideoStudio({
           />
         )}
 
-        {mode === "live" && <BoxesOverlay boxes={channel.boxes} visible={showBoxes} />}
+        {mode === "live" && (
+          <DetectionBoxesOverlay
+            boxes={channel.boxes}
+            ignoredBoxes={channel.ignored_boxes}
+            visible={showBoxes}
+          />
+        )}
 
         <div className="pointer-events-none absolute top-2.5 left-2.5 flex items-center gap-1.5">
           <span className="rounded-md bg-black/75 px-2 py-0.5 text-xs font-semibold text-white">
@@ -595,45 +640,12 @@ export function ChannelVideoStudio({
               onClick={handleTimelineClick}
               className="relative h-9 w-full cursor-pointer overflow-hidden rounded-lg border border-border bg-black/55"
             >
-              {/* Recorded video segments */}
-              {segments.map((seg, i) => {
-                const leftPct = (seg.start_sec / 86400) * 100;
-                const widthPct = Math.max(0.4, ((seg.end_sec - seg.start_sec) / 86400) * 100);
-                return (
-                  <div
-                    key={i}
-                    title={`录像 ${formatSecOfDay(seg.start_sec)} - ${formatSecOfDay(seg.end_sec)} (${formatBytes(seg.size_bytes)})`}
-                    style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-                    className="absolute inset-y-1.5 rounded-xs bg-emerald-500/45 transition-colors hover:bg-emerald-500/65"
-                  />
-                );
-              })}
-
-              {/* Future / unrecorded mask for today */}
-              {recData?.is_today && recData.now_sec < 86400 && (
-                <div
-                  style={{
-                    left: `${(recData.now_sec / 86400) * 100}%`,
-                    width: `${((86400 - recData.now_sec) / 86400) * 100}%`,
-                  }}
-                  className="pointer-events-none absolute inset-y-0 bg-muted/40"
-                />
-              )}
-
-              {/* Transcript speech markers */}
-              {markers.map((m) => (
-                <button
-                  key={m.id}
-                  type="button"
-                  title={`${formatSecOfDay(m.start_sec)}：${m.text}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    commitSeek(Math.max(0, m.start_sec - 5));
-                  }}
-                  style={{ left: `${(m.start_sec / 86400) * 100}%` }}
-                  className="absolute top-1 z-10 h-3 w-1.5 -translate-x-1/2 rounded-full bg-amber-400 shadow transition-transform hover:scale-150"
-                />
-              ))}
+              <TimelineMarks
+                segments={segments}
+                markers={markers}
+                nowSec={timelineNowSec}
+                onSeekMarker={handleSeekMarker}
+              />
 
               {/* Playhead needle */}
               <div

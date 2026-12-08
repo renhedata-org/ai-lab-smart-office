@@ -18,7 +18,7 @@ import {
   Users,
   Video,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { AnimatedNumber } from "@/components/motion/animated-number";
 import { Button } from "@/components/motion/button/base";
@@ -37,13 +37,6 @@ import {
 } from "@/components/motion/center-morph-modal";
 import { Checkbox } from "@/components/motion/checkbox";
 import { Input } from "@/components/motion/input";
-import {
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-} from "@/components/motion/select";
 import { Switch } from "@/components/motion/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import {
@@ -51,16 +44,18 @@ import {
   formatTimeShort,
   type ChannelItem,
   type DoorConfig,
+  type DoorEventItem,
   type PeopleOverviewResponse,
   type PersonItem,
 } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 interface PeoplePanelProps {
   date: string;
   channels: ChannelItem[];
   refreshSignal: number;
   onJumpToVideo: (channelId: number, isoTime: string) => void;
-  onToast: (title: string, status?: "info" | "success" | "error") => void;
+  onToast: ToastFn;
 }
 
 function readFileAsBase64(file: File): Promise<string> {
@@ -72,6 +67,13 @@ function readFileAsBase64(file: File): Promise<string> {
   });
 }
 
+/** Large lists render in pages; each "加载更多" appends another page. */
+const LIST_PAGE_SIZE = 60;
+/** Rows that scroll off-screen skip layout and paint until they come back. */
+const OFFSCREEN_SKIP_CLASS = "[content-visibility:auto]";
+
+type ToastFn = (title: string, status?: "info" | "success" | "error") => void;
+
 function matchMethodLabel(method: string): string {
   if (method === "face") return "人脸识别";
   if (method === "reid_day") return "当日衣着 Re-ID";
@@ -79,20 +81,568 @@ function matchMethodLabel(method: string): string {
   return method || "追踪识别";
 }
 
-function PersonAvatar({ person }: { person: PersonItem }) {
-  if (person.avatar_url) {
+const PersonAvatar = memo(function PersonAvatar({ name, avatarUrl }: { name: string; avatarUrl: string }) {
+  if (avatarUrl) {
     return (
       <img
-        src={person.avatar_url}
-        alt={person.name}
+        src={avatarUrl}
+        alt={name}
+        loading="lazy"
+        decoding="async"
         className="size-12 shrink-0 rounded-xl border border-border object-cover"
       />
     );
   }
   return (
     <div className="flex size-12 shrink-0 items-center justify-center rounded-xl border border-border bg-primary/15 text-sm font-bold text-primary">
-      {person.name.slice(0, 2)}
+      {name.slice(0, 2)}
     </div>
+  );
+});
+
+/** Inline name editor; owns its draft so typing re-renders only this card. */
+function InlineRename({
+  initial,
+  ariaLabel,
+  submitLabel,
+  onSubmit,
+  onCancel,
+}: {
+  initial: string;
+  ariaLabel: string;
+  submitLabel?: string;
+  onSubmit: (name: string) => void;
+  onCancel: () => void;
+}) {
+  const [value, setValue] = useState(initial);
+  return (
+    <div className="flex items-center gap-1">
+      <Input
+        aria-label={ariaLabel}
+        value={value}
+        onChange={setValue}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") onSubmit(value);
+          else if (e.key === "Escape") {
+            e.stopPropagation();
+            onCancel();
+          }
+        }}
+        className="w-28"
+        classNames={{ field: "h-7 rounded-md px-2 text-xs" }}
+      />
+      <Button
+        type="button"
+        variant="primary"
+        size="sm"
+        aria-label={submitLabel ? undefined : "保存名称"}
+        onClick={() => onSubmit(value)}
+        className="h-7 px-2 text-xs"
+      >
+        {submitLabel ?? <Check className="size-3" />}
+      </Button>
+    </div>
+  );
+}
+
+/** Resolves true when the rename was saved. */
+type RenameFn = (personId: number, name: string) => Promise<boolean>;
+
+function useRenameState(personId: number, onRename: RenameFn) {
+  const [editing, setEditing] = useState(false);
+  const submit = async (name: string) => {
+    if (!name.trim()) {
+      setEditing(false);
+      return;
+    }
+    if (await onRename(personId, name)) setEditing(false);
+  };
+  return { editing, setEditing, submit };
+}
+
+const InOfficeCard = memo(function InOfficeCard({
+  person: p,
+  doorChannelId,
+  onRename,
+  onTogglePresence,
+  onJumpToVideo,
+}: {
+  person: PersonItem;
+  doorChannelId: number;
+  onRename: RenameFn;
+  onTogglePresence: (person: PersonItem) => void;
+  onJumpToVideo: (channelId: number, isoTime: string) => void;
+}) {
+  const rename = useRenameState(p.id, onRename);
+  const arrivedAt = p.first_in_at || p.day_last_event_at;
+  return (
+    <div
+      className={cn(
+        "flex flex-col justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3 [contain-intrinsic-size:auto_140px]",
+        OFFSCREEN_SKIP_CLASS,
+      )}
+    >
+      <div className="flex items-start gap-3">
+        <PersonAvatar name={p.name} avatarUrl={p.avatar_url} />
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {rename.editing ? (
+              <InlineRename
+                initial={p.name}
+                ariaLabel="编辑人物名称"
+                onSubmit={rename.submit}
+                onCancel={() => rename.setEditing(false)}
+              />
+            ) : (
+              <span className="truncate font-semibold text-sm">{p.name}</span>
+            )}
+            <AnimatedBadge status={p.is_known ? "success" : "warning"} size="sm" showIcon={false}>
+              {p.is_known ? p.role : "待命名"}
+            </AnimatedBadge>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
+            <span className="inline-flex items-center gap-1">
+              <Clock className="size-3" />
+              到岗 {formatTimeShort(arrivedAt)} · 累计 {p.dwell_minutes ?? 0} 分钟
+            </span>
+          </div>
+          {p.day_zone_name && (
+            <div className="flex items-center gap-1 text-[11px] text-primary">
+              <MapPin className="size-3" />
+              最近区域：{p.day_zone_name} ({formatTimeShort(p.day_seen_at)})
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => rename.setEditing(true)}
+          className="h-7 px-2 text-[11px]"
+        >
+          <Pencil className="size-3" />
+          改名
+        </Button>
+        {arrivedAt && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => onJumpToVideo(doorChannelId, arrivedAt)}
+            className="h-7 px-2 text-[11px] text-primary"
+          >
+            <Video className="size-3" />
+            回看进门
+          </Button>
+        )}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={() => onTogglePresence(p)}
+          className="ml-auto h-7 px-2 text-[11px]"
+        >
+          <LogOut className="size-3" />
+          标为已出
+        </Button>
+      </div>
+    </div>
+  );
+});
+
+const LeftTodayChip = memo(function LeftTodayChip({
+  person: p,
+  onTogglePresence,
+}: {
+  person: PersonItem;
+  onTogglePresence: (person: PersonItem) => void;
+}) {
+  return (
+    <div className="flex items-center gap-2 rounded-xl border border-border bg-muted/25 px-2.5 py-1.5 text-xs">
+      <span className="font-medium">{p.name}</span>
+      <span className="text-muted-foreground">
+        {formatTimeShort(p.day_last_event_at)} 离开 · {p.dwell_minutes ?? 0} 分钟
+      </span>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={() => onTogglePresence(p)}
+        className="h-6 px-1.5 text-[11px]"
+      >
+        标为在场
+      </Button>
+    </div>
+  );
+});
+
+const DoorEventRow = memo(function DoorEventRow({
+  event: ev,
+  onToggleDirection,
+  onDelete,
+  onJumpToVideo,
+}: {
+  event: DoorEventItem;
+  onToggleDirection: (ev: DoorEventItem) => void;
+  onDelete: (ev: DoorEventItem) => void;
+  onJumpToVideo: (channelId: number, isoTime: string) => void;
+}) {
+  const thumb = ev.face_url || ev.snapshot_url;
+  const scorePct = (ev.match_score * 100).toFixed(0);
+  return (
+    <div
+      className={cn(
+        "flex items-center gap-3 rounded-xl border border-border bg-muted/25 p-2.5 text-xs [contain-intrinsic-size:auto_78px]",
+        OFFSCREEN_SKIP_CLASS,
+      )}
+    >
+      {thumb ? (
+        <img
+          src={thumb}
+          alt={ev.person_name}
+          loading="lazy"
+          decoding="async"
+          className="size-14 shrink-0 rounded-lg border border-border object-cover"
+        />
+      ) : (
+        <div className="flex size-14 shrink-0 items-center justify-center rounded-lg border border-border bg-muted text-muted-foreground">
+          <DoorOpen className="size-5" />
+        </div>
+      )}
+
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <AnimatedBadge
+            status={ev.direction === "in" ? "success" : "warning"}
+            size="sm"
+            showIcon={false}
+          >
+            {ev.direction === "in" ? (
+              <span className="inline-flex items-center gap-1">
+                <LogIn className="size-3" /> 进入
+              </span>
+            ) : (
+              <span className="inline-flex items-center gap-1">
+                <LogOut className="size-3" /> 离开
+              </span>
+            )}
+          </AnimatedBadge>
+          <span className="font-semibold text-sm text-foreground">{ev.person_name}</span>
+          {ev.match_method === "reid_guess" ? (
+            <AnimatedBadge
+              status="neutral"
+              size="sm"
+              showIcon={false}
+              title="低置信度推测：按衣着相似度归到当前在场的最相似人员，请核对"
+            >
+              推测 ({scorePct}%)
+            </AnimatedBadge>
+          ) : (
+            <AnimatedBadge status="info" size="sm" showIcon={false}>
+              {matchMethodLabel(ev.match_method)} ({scorePct}%)
+            </AnimatedBadge>
+          )}
+        </div>
+        <div className="text-muted-foreground">
+          通道 D{ev.channel_id} · {formatTimeShort(ev.event_time)}
+        </div>
+      </div>
+
+      <div className="flex shrink-0 items-center gap-1.5">
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => onToggleDirection(ev)}
+          title={ev.direction === "in" ? "纠正为离开" : "纠正为进入"}
+          className="h-8 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground"
+        >
+          <ArrowLeftRight className="size-3.5" />
+          {ev.direction === "in" ? "改为离开" : "改为进入"}
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={() => onJumpToVideo(ev.channel_id, ev.event_time)}
+          className="h-8 rounded-lg px-2.5 text-xs"
+        >
+          <Video className="size-3.5" />
+          回看录像
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => onDelete(ev)}
+          title="删除此条记录"
+          aria-label={`删除「${ev.person_name}」的该条出入记录`}
+          className="h-8 w-8 rounded-lg p-0 text-muted-foreground hover:text-destructive"
+        >
+          <Trash2 className="size-3.5" />
+        </Button>
+      </div>
+    </div>
+  );
+});
+
+const ProfileCard = memo(function ProfileCard({
+  person: p,
+  canMerge,
+  onRename,
+  onUploadFace,
+  onTogglePresence,
+  onDelete,
+  onOpenMerge,
+}: {
+  person: PersonItem;
+  canMerge: boolean;
+  onRename: RenameFn;
+  onUploadFace: (personId: number) => void;
+  onTogglePresence: (person: PersonItem) => void;
+  onDelete: (person: PersonItem) => void;
+  onOpenMerge: (person: PersonItem) => void;
+}) {
+  const rename = useRenameState(p.id, onRename);
+  return (
+    <div
+      className={cn(
+        "flex flex-col justify-between gap-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs [contain-intrinsic-size:auto_170px]",
+        OFFSCREEN_SKIP_CLASS,
+      )}
+    >
+      <div className="flex items-start gap-3">
+        <PersonAvatar name={p.name} avatarUrl={p.avatar_url} />
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {rename.editing ? (
+              <InlineRename
+                initial={p.name}
+                ariaLabel="输入姓名"
+                submitLabel="保存"
+                onSubmit={rename.submit}
+                onCancel={() => rename.setEditing(false)}
+              />
+            ) : (
+              <span className="truncate text-sm font-semibold">{p.name}</span>
+            )}
+            <AnimatedBadge status={p.status === "in" ? "success" : "neutral"} size="sm" showIcon={false}>
+              {p.status === "in" ? "在岗" : "不在场"}
+            </AnimatedBadge>
+          </div>
+          <div className="text-muted-foreground">
+            {p.role} · 人脸模板 {p.face_count ?? 0} · 当日衣着 {p.body_count ?? 0}
+          </div>
+          {p.last_event_at && (
+            <div className="text-muted-foreground">
+              最近门口：{formatTimeShort(p.last_event_at)} ({p.last_direction === "in" ? "进入" : "离开"})
+            </div>
+          )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={() => rename.setEditing(true)}
+          className="h-7 px-2 text-[11px]"
+        >
+          <Pencil className="size-3" />
+          重命名
+        </Button>
+
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={() => onUploadFace(p.id)}
+          className="h-7 px-2 text-[11px]"
+        >
+          <Upload className="size-3" />
+          补录人脸
+        </Button>
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => onTogglePresence(p)}
+          className="h-7 px-2 text-[11px]"
+        >
+          {p.day_status === "in" ? "标为已出" : "标为在场"}
+        </Button>
+
+        {canMerge && (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={() => onOpenMerge(p)}
+            className="h-7 px-2 text-[11px]"
+          >
+            <Merge className="size-3" />
+            合并到...
+          </Button>
+        )}
+
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon"
+          aria-label={`删除${p.name}`}
+          onClick={() => onDelete(p)}
+          className="ml-auto size-7 text-destructive hover:bg-destructive/10"
+        >
+          <Trash2 className="size-3.5" />
+        </Button>
+      </div>
+    </div>
+  );
+});
+
+function LoadMoreButton({
+  shown,
+  total,
+  onMore,
+}: {
+  shown: number;
+  total: number;
+  onMore: () => void;
+}) {
+  if (shown >= total) return null;
+  return (
+    <div className="flex justify-center pt-1">
+      <Button type="button" variant="secondary" size="sm" onClick={onMore} className="h-8 rounded-full px-4 text-xs">
+        加载更多（已显示 {shown} / {total}）
+      </Button>
+    </div>
+  );
+}
+
+/** Candidate cap in the merge picker; typing narrows the rest. */
+const MERGE_CANDIDATE_LIMIT = 50;
+
+function MergeDialog({
+  source,
+  persons,
+  onClose,
+  onConfirm,
+}: {
+  source: PersonItem | null;
+  persons: PersonItem[];
+  onClose: () => void;
+  onConfirm: (sourceId: number, targetId: number) => Promise<boolean>;
+}) {
+  const [query, setQuery] = useState("");
+  const [targetId, setTargetId] = useState<number | null>(null);
+  const [merging, setMerging] = useState(false);
+
+  useEffect(() => {
+    setQuery("");
+    setTargetId(null);
+  }, [source?.id]);
+
+  const candidates = useMemo(() => {
+    if (!source) return { items: [] as PersonItem[], total: 0 };
+    const q = query.trim().toLowerCase();
+    const matches = persons.filter(
+      (p) =>
+        p.id !== source.id &&
+        (!q || p.name.toLowerCase().includes(q) || (p.role || "").toLowerCase().includes(q)),
+    );
+    // Named employees first; they are the usual merge targets.
+    matches.sort((a, b) => Number(b.is_known) - Number(a.is_known));
+    return { items: matches.slice(0, MERGE_CANDIDATE_LIMIT), total: matches.length };
+  }, [persons, source, query]);
+
+  const target = targetId === null ? null : (persons.find((p) => p.id === targetId) ?? null);
+
+  return (
+    <CenterMorphModal
+      open={source !== null}
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
+    >
+      <CenterMorphModalContent ariaLabel="合并人物档案" className="max-w-md">
+        {source && (
+          <div className="space-y-3 p-5">
+            <div className="pr-8">
+              <h3 className="text-base font-semibold">合并「{source.name}」到已有人物</h3>
+              <p className="text-xs text-muted-foreground">
+                合并后该档案的人脸/衣着模板与出入记录归入目标人物，原档案删除
+              </p>
+            </div>
+            <Input
+              aria-label="搜索目标人物"
+              placeholder="输入姓名或角色筛选..."
+              value={query}
+              onChange={setQuery}
+              classNames={{ field: "h-8 rounded-lg px-2.5 text-xs" }}
+            />
+            <div role="listbox" aria-label="目标人物" className="max-h-72 space-y-1 overflow-y-auto pr-1">
+              {candidates.items.length === 0 ? (
+                <div className="py-6 text-center text-xs text-muted-foreground">没有符合条件的人物</div>
+              ) : (
+                candidates.items.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    role="option"
+                    aria-selected={targetId === p.id}
+                    onClick={() => setTargetId(p.id)}
+                    className={cn(
+                      "flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors",
+                      targetId === p.id
+                        ? "bg-primary/15 text-foreground"
+                        : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                    )}
+                  >
+                    <span className="truncate">
+                      {p.name} <span className="text-muted-foreground">({p.role || "未设置"})</span>
+                    </span>
+                    {targetId === p.id ? <Check className="size-3.5 shrink-0" /> : null}
+                  </button>
+                ))
+              )}
+            </div>
+            {candidates.total > candidates.items.length && (
+              <p className="text-[11px] text-muted-foreground">
+                仅显示前 {candidates.items.length} / {candidates.total} 个，输入姓名可缩小范围
+              </p>
+            )}
+            <div className="flex justify-end gap-2 pt-1">
+              <Button type="button" variant="ghost" size="sm" onClick={onClose}>
+                取消
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                disabled={!target || merging}
+                onClick={async () => {
+                  if (!target) return;
+                  setMerging(true);
+                  try {
+                    if (await onConfirm(source.id, target.id)) onClose();
+                  } finally {
+                    setMerging(false);
+                  }
+                }}
+              >
+                <Merge className="size-3.5" />
+                {merging ? "合并中..." : target ? `合并到「${target.name}」` : "选择目标人物"}
+              </Button>
+            </div>
+          </div>
+        )}
+      </CenterMorphModalContent>
+    </CenterMorphModal>
   );
 }
 
@@ -115,9 +665,9 @@ export function PeoplePanel({
   const [creating, setCreating] = useState(false);
 
   const [profileFilter, setProfileFilter] = useState<"all" | "known" | "unknown">("all");
-  const [editingPersonId, setEditingPersonId] = useState<number | null>(null);
-  const [editName, setEditName] = useState("");
-  const [mergeTargetMap, setMergeTargetMap] = useState<Record<number, string>>({});
+  const [profileLimit, setProfileLimit] = useState(LIST_PAGE_SIZE);
+  const [eventLimit, setEventLimit] = useState(LIST_PAGE_SIZE);
+  const [mergeSource, setMergeSource] = useState<PersonItem | null>(null);
   const faceUploadInputRef = useRef<HTMLInputElement | null>(null);
   const uploadTargetPersonIdRef = useRef<number | null>(null);
 
@@ -175,6 +725,17 @@ export function PeoplePanel({
     return all;
   }, [overview?.all_persons, profileFilter]);
 
+  useEffect(() => setProfileLimit(LIST_PAGE_SIZE), [profileFilter]);
+  useEffect(() => setEventLimit(LIST_PAGE_SIZE), [date]);
+
+  const visibleProfiles = useMemo(
+    () => filteredProfiles.slice(0, profileLimit),
+    [filteredProfiles, profileLimit],
+  );
+  const allEvents = overview?.events;
+  const visibleEvents = useMemo(() => (allEvents ?? []).slice(0, eventLimit), [allEvents, eventLimit]);
+  const doorChannelId = overview?.door_config?.channel_id ?? 6;
+
   const handleCreatePerson = async () => {
     if (!newName.trim()) {
       onToast("请输入姓名", "error");
@@ -200,85 +761,100 @@ export function PeoplePanel({
     }
   };
 
-  const handleRenameSubmit = async (personId: number) => {
-    if (!editName.trim()) {
-      setEditingPersonId(null);
-      return;
-    }
-    try {
-      await api.patchPerson(personId, { name: editName.trim(), is_known: true });
-      setEditingPersonId(null);
-      onToast("人物名称已更新", "success");
-      await loadOverview();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "改名失败", "error");
-    }
-  };
+  // Handlers below are identity-stable so memoized rows skip unrelated renders.
+  const handleRename = useCallback<RenameFn>(
+    async (personId, name) => {
+      try {
+        await api.patchPerson(personId, { name: name.trim(), is_known: true });
+        onToast("人物名称已更新", "success");
+        await loadOverview();
+        return true;
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "改名失败", "error");
+        return false;
+      }
+    },
+    [loadOverview, onToast],
+  );
 
-  const handleTogglePresence = async (person: PersonItem) => {
-    const next = person.day_status === "in" ? "out" : "in";
-    try {
-      await api.setPersonPresence(person.id, next);
-      onToast(`已将 ${person.name} 标记为${next === "in" ? "在办公室" : "已外出"}`, "success");
-      await loadOverview();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "更新状态失败", "error");
-    }
-  };
+  const handleTogglePresence = useCallback(
+    async (person: PersonItem) => {
+      const next = person.day_status === "in" ? "out" : "in";
+      try {
+        await api.setPersonPresence(person.id, next);
+        onToast(`已将 ${person.name} 标记为${next === "in" ? "在办公室" : "已外出"}`, "success");
+        await loadOverview();
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "更新状态失败", "error");
+      }
+    },
+    [loadOverview, onToast],
+  );
 
-  const handleMerge = async (sourceId: number) => {
-    const targetStr = mergeTargetMap[sourceId];
-    if (!targetStr) {
-      onToast("请先选择要合并到的目标人物", "error");
-      return;
-    }
-    const targetId = Number(targetStr);
-    try {
-      await api.mergePersons(sourceId, targetId);
-      onToast("已合并人物模板与历史记录", "success");
-      await loadOverview();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "合并失败", "error");
-    }
-  };
+  const handleMerge = useCallback(
+    async (sourceId: number, targetId: number) => {
+      try {
+        await api.mergePersons(sourceId, targetId);
+        onToast("已合并人物模板与历史记录", "success");
+        await loadOverview();
+        return true;
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "合并失败", "error");
+        return false;
+      }
+    },
+    [loadOverview, onToast],
+  );
 
-  const handleDeletePerson = async (person: PersonItem) => {
-    try {
-      await api.deletePerson(person.id);
-      onToast(`已删除「${person.name}」`, "info");
-      await loadOverview();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "删除失败", "error");
-    }
-  };
+  const handleDeletePerson = useCallback(
+    async (person: PersonItem) => {
+      try {
+        await api.deletePerson(person.id);
+        onToast(`已删除「${person.name}」`, "info");
+        await loadOverview();
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "删除失败", "error");
+      }
+    },
+    [loadOverview, onToast],
+  );
 
-  const handleToggleEventDirection = async (ev: {
-    id: number;
-    person_name: string;
-    direction: string;
-  }) => {
-    const next: "in" | "out" = ev.direction === "in" ? "out" : "in";
-    try {
-      await api.updateDoorEventDirection(ev.id, next);
-      onToast(
-        `已将「${ev.person_name}」该条记录更正为${next === "in" ? "进入" : "离开"}`,
-        "success",
-      );
-      await loadOverview();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "更正方向失败", "error");
-    }
-  };
+  const handleUploadFace = useCallback((personId: number) => {
+    uploadTargetPersonIdRef.current = personId;
+    faceUploadInputRef.current?.click();
+  }, []);
 
-  const handleDeleteEvent = async (ev: { id: number; person_name: string }) => {
-    try {
-      await api.deleteDoorEvent(ev.id);
-      onToast(`已删除「${ev.person_name}」的该条出入记录`, "info");
-      await loadOverview();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : "删除记录失败", "error");
-    }
-  };
+  const handleCloseMerge = useCallback(() => setMergeSource(null), []);
+
+  const handleToggleEventDirection = useCallback(
+    async (ev: DoorEventItem) => {
+      const next: "in" | "out" = ev.direction === "in" ? "out" : "in";
+      try {
+        await api.updateDoorEventDirection(ev.id, next);
+        onToast(
+          `已将「${ev.person_name}」该条记录更正为${next === "in" ? "进入" : "离开"}`,
+          "success",
+        );
+        await loadOverview();
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "更正方向失败", "error");
+      }
+    },
+    [loadOverview, onToast],
+  );
+
+  const handleDeleteEvent = useCallback(
+    async (ev: DoorEventItem) => {
+      try {
+        await api.deleteDoorEvent(ev.id);
+        onToast(`已删除「${ev.person_name}」的该条出入记录`, "info");
+        await loadOverview();
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : "删除记录失败", "error");
+      }
+    },
+    [loadOverview, onToast],
+  );
 
   const handleFaceFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -514,101 +1090,14 @@ export function PeoplePanel({
               ) : (
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   {overview?.in_office_persons.map((p) => (
-                    <div
+                    <InOfficeCard
                       key={p.id}
-                      className="flex flex-col justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-3"
-                    >
-                      <div className="flex items-start gap-3">
-                        <PersonAvatar person={p} />
-                        <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            {editingPersonId === p.id ? (
-                              <div className="flex items-center gap-1">
-                                <Input
-                                  aria-label="编辑人物名称"
-                                  value={editName}
-                                  onChange={setEditName}
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Enter") handleRenameSubmit(p.id);
-                                  }}
-                                  className="w-28"
-                                  classNames={{ field: "h-7 rounded-md px-2 text-xs" }}
-                                />
-                                <Button
-                                  type="button"
-                                  variant="primary"
-                                  size="sm"
-                                  onClick={() => handleRenameSubmit(p.id)}
-                                  className="h-7 px-2 text-xs"
-                                >
-                                  <Check className="size-3" />
-                                </Button>
-                              </div>
-                            ) : (
-                              <span className="truncate font-semibold text-sm">{p.name}</span>
-                            )}
-                            <AnimatedBadge status={p.is_known ? "success" : "warning"} size="sm" showIcon={false}>
-                              {p.is_known ? p.role : "待命名"}
-                            </AnimatedBadge>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                            <span className="inline-flex items-center gap-1">
-                              <Clock className="size-3" />
-                              到岗 {formatTimeShort(p.first_in_at || p.day_last_event_at)} · 累计 {p.dwell_minutes ?? 0} 分钟
-                            </span>
-                          </div>
-                          {p.day_zone_name && (
-                            <div className="flex items-center gap-1 text-[11px] text-primary">
-                              <MapPin className="size-3" />
-                              最近区域：{p.day_zone_name} ({formatTimeShort(p.day_seen_at)})
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => {
-                            setEditingPersonId(p.id);
-                            setEditName(p.name);
-                          }}
-                          className="h-7 px-2 text-[11px]"
-                        >
-                          <Pencil className="size-3" />
-                          改名
-                        </Button>
-                        {(p.first_in_at || p.day_last_event_at) && (
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            onClick={() =>
-                              onJumpToVideo(
-                                overview?.door_config?.channel_id ?? 6,
-                                p.first_in_at || p.day_last_event_at || "",
-                              )
-                            }
-                            className="h-7 px-2 text-[11px] text-primary"
-                          >
-                            <Video className="size-3" />
-                            回看进门
-                          </Button>
-                        )}
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => handleTogglePresence(p)}
-                          className="ml-auto h-7 px-2 text-[11px]"
-                        >
-                          <LogOut className="size-3" />
-                          标为已出
-                        </Button>
-                      </div>
-                    </div>
+                      person={p}
+                      doorChannelId={doorChannelId}
+                      onRename={handleRename}
+                      onTogglePresence={handleTogglePresence}
+                      onJumpToVideo={onJumpToVideo}
+                    />
                   ))}
                 </div>
               )}
@@ -618,24 +1107,7 @@ export function PeoplePanel({
                   <div className="text-xs font-semibold text-muted-foreground">今日已外出 / 离开记录</div>
                   <div className="flex flex-wrap gap-2">
                     {overview?.left_today_persons.map((p) => (
-                      <div
-                        key={p.id}
-                        className="flex items-center gap-2 rounded-xl border border-border bg-muted/25 px-2.5 py-1.5 text-xs"
-                      >
-                        <span className="font-medium">{p.name}</span>
-                        <span className="text-muted-foreground">
-                          {formatTimeShort(p.day_last_event_at)} 离开 · {p.dwell_minutes ?? 0} 分钟
-                        </span>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleTogglePresence(p)}
-                          className="h-6 px-1.5 text-[11px]"
-                        >
-                          标为在场
-                        </Button>
-                      </div>
+                      <LeftTodayChip key={p.id} person={p} onTogglePresence={handleTogglePresence} />
                     ))}
                   </div>
                 </div>
@@ -655,91 +1127,26 @@ export function PeoplePanel({
             </CardHeader>
             <CardContent>
               <div className="max-h-[660px] space-y-2.5 overflow-y-auto pr-1">
-                {(overview?.events.length ?? 0) === 0 ? (
+                {visibleEvents.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
                     当日暂无 D6 出入事件记录。人员走过前厅玻璃门线后会自动生成记录。
                   </div>
                 ) : (
-                  overview?.events.map((ev) => (
-                    <div
+                  visibleEvents.map((ev) => (
+                    <DoorEventRow
                       key={ev.id}
-                      className="flex items-center gap-3 rounded-xl border border-border bg-muted/25 p-2.5 text-xs"
-                    >
-                      {(ev.face_url || ev.snapshot_url) ? (
-                        <img
-                          src={ev.face_url || ev.snapshot_url}
-                          alt={ev.person_name}
-                          className="size-14 shrink-0 rounded-lg border border-border object-cover"
-                        />
-                      ) : (
-                        <div className="flex size-14 shrink-0 items-center justify-center rounded-lg border border-border bg-muted text-muted-foreground">
-                          <DoorOpen className="size-5" />
-                        </div>
-                      )}
-
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <AnimatedBadge
-                            status={ev.direction === "in" ? "success" : "warning"}
-                            size="sm"
-                            showIcon={false}
-                          >
-                            {ev.direction === "in" ? (
-                              <span className="inline-flex items-center gap-1">
-                                <LogIn className="size-3" /> 进入
-                              </span>
-                            ) : (
-                              <span className="inline-flex items-center gap-1">
-                                <LogOut className="size-3" /> 离开
-                              </span>
-                            )}
-                          </AnimatedBadge>
-                          <span className="font-semibold text-sm text-foreground">{ev.person_name}</span>
-                          <AnimatedBadge status="info" size="sm" showIcon={false}>
-                            {matchMethodLabel(ev.match_method)} ({(ev.match_score * 100).toFixed(0)}%)
-                          </AnimatedBadge>
-                        </div>
-                        <div className="text-muted-foreground">
-                          通道 D{ev.channel_id} · {formatTimeShort(ev.event_time)}
-                        </div>
-                      </div>
-
-                      <div className="flex shrink-0 items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleToggleEventDirection(ev)}
-                          title={ev.direction === "in" ? "纠正为离开" : "纠正为进入"}
-                          className="h-8 rounded-lg px-2 text-xs text-muted-foreground hover:text-foreground"
-                        >
-                          <ArrowLeftRight className="size-3.5" />
-                          {ev.direction === "in" ? "改为离开" : "改为进入"}
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => onJumpToVideo(ev.channel_id, ev.event_time)}
-                          className="h-8 rounded-lg px-2.5 text-xs"
-                        >
-                          <Video className="size-3.5" />
-                          回看录像
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => handleDeleteEvent(ev)}
-                          title="删除此条记录"
-                          className="h-8 w-8 rounded-lg p-0 text-muted-foreground hover:text-destructive"
-                        >
-                          <Trash2 className="size-3.5" />
-                        </Button>
-                      </div>
-                    </div>
+                      event={ev}
+                      onToggleDirection={handleToggleEventDirection}
+                      onDelete={handleDeleteEvent}
+                      onJumpToVideo={onJumpToVideo}
+                    />
                   ))
                 )}
+                <LoadMoreButton
+                  shown={visibleEvents.length}
+                  total={allEvents?.length ?? 0}
+                  onMore={() => setEventLimit((n) => n + LIST_PAGE_SIZE)}
+                />
               </div>
             </CardContent>
           </Card>
@@ -763,6 +1170,7 @@ export function PeoplePanel({
                   type="button"
                   variant={profileFilter === f ? "primary" : "secondary"}
                   size="sm"
+                  aria-pressed={profileFilter === f}
                   onClick={() => setProfileFilter(f)}
                   className="h-8 rounded-full px-3 text-xs"
                 >
@@ -771,151 +1179,42 @@ export function PeoplePanel({
               ))}
             </CardAction>
           </CardHeader>
-          <CardContent>
+          <CardContent className="space-y-3">
             {filteredProfiles.length === 0 ? (
               <div className="rounded-xl border border-dashed border-border p-10 text-center text-sm text-muted-foreground">
                 暂无符合条件的人物档案，可点击右上角「新增员工」上传照片建档。
               </div>
             ) : (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-                {filteredProfiles.map((p) => (
-                  <div
+                {visibleProfiles.map((p) => (
+                  <ProfileCard
                     key={p.id}
-                    className="flex flex-col justify-between gap-3 rounded-xl border border-border bg-muted/25 p-3.5 text-xs"
-                  >
-                    <div className="flex items-start gap-3">
-                      <PersonAvatar person={p} />
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {editingPersonId === p.id ? (
-                            <div className="flex items-center gap-1">
-                              <Input
-                                aria-label="输入姓名"
-                                value={editName}
-                                onChange={setEditName}
-                                onKeyDown={(e) => {
-                                  if (e.key === "Enter") handleRenameSubmit(p.id);
-                                }}
-                                className="w-28"
-                                classNames={{ field: "h-7 rounded-md px-2 text-xs" }}
-                              />
-                              <Button
-                                type="button"
-                                variant="primary"
-                                size="sm"
-                                onClick={() => handleRenameSubmit(p.id)}
-                                className="h-7 px-2 text-xs"
-                              >
-                                保存
-                              </Button>
-                            </div>
-                          ) : (
-                            <span className="truncate text-sm font-semibold">{p.name}</span>
-                          )}
-                          <AnimatedBadge status={p.status === "in" ? "success" : "neutral"} size="sm" showIcon={false}>
-                            {p.status === "in" ? "在岗" : "不在场"}
-                          </AnimatedBadge>
-                        </div>
-                        <div className="text-muted-foreground">
-                          {p.role} · 人脸模板 {p.face_count ?? 0} · 当日衣着 {p.body_count ?? 0}
-                        </div>
-                        {p.last_event_at && (
-                          <div className="text-muted-foreground">
-                            最近门口：{formatTimeShort(p.last_event_at)} ({p.last_direction === "in" ? "进入" : "离开"})
-                          </div>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-1.5 border-t border-border/60 pt-2.5">
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => {
-                          setEditingPersonId(p.id);
-                          setEditName(p.name);
-                        }}
-                        className="h-7 px-2 text-[11px]"
-                      >
-                        <Pencil className="size-3" />
-                        重命名
-                      </Button>
-
-                      <Button
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => {
-                          uploadTargetPersonIdRef.current = p.id;
-                          faceUploadInputRef.current?.click();
-                        }}
-                        className="h-7 px-2 text-[11px]"
-                      >
-                        <Upload className="size-3" />
-                        补录人脸
-                      </Button>
-
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => handleTogglePresence(p)}
-                        className="h-7 px-2 text-[11px]"
-                      >
-                        {p.day_status === "in" ? "标为已出" : "标为在场"}
-                      </Button>
-
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        aria-label={`删除${p.name}`}
-                        onClick={() => handleDeletePerson(p)}
-                        className="ml-auto size-7 text-destructive hover:bg-destructive/10"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </Button>
-                    </div>
-
-                    {(overview?.all_persons.length ?? 0) > 1 && (
-                      <div className="flex items-center gap-1.5 pt-1">
-                        <Select
-                          value={mergeTargetMap[p.id] || ""}
-                          onValueChange={(v) => setMergeTargetMap((prev) => ({ ...prev, [p.id]: v }))}
-                        >
-                          <SelectTrigger className="h-7 flex-1 rounded-lg text-[11px]">
-                            <SelectValue placeholder="合并到已有员工..." />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {(overview?.all_persons ?? [])
-                              .filter((other) => other.id !== p.id)
-                              .map((other) => (
-                                <SelectItem key={other.id} value={String(other.id)}>
-                                  {other.name} ({other.role})
-                                </SelectItem>
-                              ))}
-                          </SelectContent>
-                        </Select>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() => handleMerge(p.id)}
-                          className="h-7 shrink-0 rounded-lg px-2 text-[11px]"
-                        >
-                          <Merge className="size-3" />
-                          合并
-                        </Button>
-                      </div>
-                    )}
-                  </div>
+                    person={p}
+                    canMerge={(overview?.all_persons.length ?? 0) > 1}
+                    onRename={handleRename}
+                    onUploadFace={handleUploadFace}
+                    onTogglePresence={handleTogglePresence}
+                    onDelete={handleDeletePerson}
+                    onOpenMerge={setMergeSource}
+                  />
                 ))}
               </div>
             )}
+            <LoadMoreButton
+              shown={visibleProfiles.length}
+              total={filteredProfiles.length}
+              onMore={() => setProfileLimit((n) => n + LIST_PAGE_SIZE)}
+            />
           </CardContent>
         </Card>
       )}
+
+      <MergeDialog
+        source={mergeSource}
+        persons={overview?.all_persons ?? []}
+        onClose={handleCloseMerge}
+        onConfirm={handleMerge}
+      />
 
       {/* Sub-tab 3: Door Line Calibration + D6 Historical Backfill */}
       {subTab === "door" && draftConfig && (

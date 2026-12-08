@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import os
 import re
 import subprocess
 import threading
@@ -20,6 +19,7 @@ import numpy as np
 
 from .config import Settings
 from .db import Database
+from .ffmpeg_hw import hw_decode_input_args
 from .nvr import NVRClient, parse_nvr_timestamp
 from .reid import PersonRecognitionEngine
 from .vision import PeopleDetector
@@ -65,6 +65,31 @@ def _line_dist_and_proj(
     return cross / (len_sq ** 0.5), proj
 
 
+# Per-track feature samples kept for aggregation: (quality, unit vector, crop), best first.
+_Sample = tuple[float, np.ndarray, np.ndarray | None]
+_TRACK_TOP_K = 3
+
+
+def _keep_top(samples: list[_Sample], quality: float, vec: np.ndarray, crop: np.ndarray | None) -> None:
+    """Insert a sample, keeping only the _TRACK_TOP_K best by quality (crops are copied off the frame buffer)."""
+    if len(samples) >= _TRACK_TOP_K and quality <= samples[-1][0]:
+        return
+    samples.append((quality, vec, crop.copy() if crop is not None else None))
+    samples.sort(key=lambda s: s[0], reverse=True)
+    del samples[_TRACK_TOP_K:]
+
+
+def _mean_unit(samples: list[_Sample]) -> np.ndarray | None:
+    """L2-normalized mean of the kept unit vectors."""
+    if not samples:
+        return None
+    mean = np.mean([s[1] for s in samples], axis=0)
+    norm = float(np.linalg.norm(mean))
+    if norm <= 1e-9 or not np.isfinite(norm):
+        return samples[0][1]
+    return (mean / norm).astype(np.float32)
+
+
 @dataclass
 class _Track:
     track_id: int
@@ -86,12 +111,8 @@ class _Track:
     pending_direction: str = ""
     crossed_ts: float = 0.0
     last_emitted_ts: float = -1e9
-    best_face_vec: np.ndarray | None = None
-    best_face_score: float = 0.0
-    best_face_crop: np.ndarray | None = None
-    best_body_vec: np.ndarray | None = None
-    best_body_crop: np.ndarray | None = None
-    best_body_quality: float = -1.0
+    face_samples: list[_Sample] = field(default_factory=list)
+    body_samples: list[_Sample] = field(default_factory=list)
     emitted_at_wall: datetime = field(default_factory=lambda: datetime.now())
 
 
@@ -153,9 +174,7 @@ class DoorTrackManager:
         tr.opp_max_depth = 0.0
         tr.pending_direction = ""
         tr.last_emitted_ts = frame_ts
-        tr.best_face_vec = None
-        tr.best_face_score = 0.0
-        tr.best_face_crop = None
+        tr.face_samples = []
 
     def step(
         self,
@@ -298,7 +317,8 @@ class DoorTrackManager:
         in_door_zone = 0.28 <= cx <= 0.76 and 0.16 <= cy <= 0.80
         if not in_door_zone:
             return
-        if tr.hits > 3 and (tr.hits % 2 != 0) and tr.best_face_score >= 0.72:
+        best_face_score = tr.face_samples[0][0] if tr.face_samples else 0.0
+        if tr.hits > 3 and (tr.hits % 2 != 0) and best_face_score >= 0.72:
             return
 
         feat = self.reid.extract_from_person_box(frame_bgr, det)
@@ -311,16 +331,10 @@ class DoorTrackManager:
             * (0.35 if clipped else 1.0)
             * (1.2 if (0.22 <= bh <= 0.68 and not clipped) else 0.75)
         )
-        if feat["face_vec"] is not None and feat["face_score"] > tr.best_face_score:
-            tr.best_face_vec = feat["face_vec"]
-            tr.best_face_score = float(feat["face_score"])
-            tr.best_face_crop = feat["face_crop"]
-        if feat["body_vec"] is not None and (
-            tr.best_body_vec is None or body_q >= tr.best_body_quality * 0.95
-        ):
-            tr.best_body_vec = feat["body_vec"]
-            tr.best_body_crop = feat["body_crop"]
-            tr.best_body_quality = body_q
+        if feat["face_vec"] is not None:
+            _keep_top(tr.face_samples, float(feat["face_score"]), feat["face_vec"], feat["face_crop"])
+        if feat["body_vec"] is not None:
+            _keep_top(tr.body_samples, body_q, feat["body_vec"], feat["body_crop"])
 
     def _check_crossing(self, tr: _Track, frame_ts: float, frame_dt: datetime) -> None:
         if tr.pending_direction or tr.hits < 2:
@@ -395,11 +409,11 @@ class DoorTrackManager:
             "track_id": tr.track_id,
             "direction": tr.pending_direction,
             "event_dt": tr.emitted_at_wall,
-            "face_vec": tr.best_face_vec,
-            "face_score": tr.best_face_score,
-            "face_crop": tr.best_face_crop,
-            "body_vec": tr.best_body_vec,
-            "body_crop": tr.best_body_crop,
+            "face_vec": _mean_unit(tr.face_samples),
+            "face_score": tr.face_samples[0][0] if tr.face_samples else 0.0,
+            "face_crop": tr.face_samples[0][2] if tr.face_samples else None,
+            "body_vec": _mean_unit(tr.body_samples),
+            "body_crop": tr.body_samples[0][2] if tr.body_samples else None,
         }
 
     def should_record_person_event(self, person_id: int, direction: str, event_ts: float) -> bool:
@@ -415,9 +429,10 @@ class DoorTrackManager:
 class EntranceMonitorWorker:
     """Runs D6 live 4MP door-crossing monitor and optional historical D6 backfill."""
 
-    FRAME_W = 1280
-    FRAME_H = 720
-    FRAME_BYTES = 1280 * 720 * 3
+    # Door frames are decoded at 1080p so faces carry enough pixels for ArcFace.
+    FRAME_W = 1920
+    FRAME_H = 1080
+    FRAME_BYTES = FRAME_W * FRAME_H * 3
 
     def __init__(
         self,
@@ -556,6 +571,7 @@ class EntranceMonitorWorker:
                 "tcp",
                 "-timeout",
                 "10000000",
+                *hw_decode_input_args(),
                 "-i",
                 rtsp_url,
                 "-an",
@@ -577,7 +593,6 @@ class EntranceMonitorWorker:
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
                 )
                 assert proc.stdout is not None
                 while not self._stop_event.is_set():
@@ -756,7 +771,9 @@ class EntranceMonitorWorker:
                         if resp.status_code >= 400:
                             raise RuntimeError(f"ISAPI download HTTP {resp.status_code}")
 
-                        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-threads", "8", "-i", "pipe:0", "-an"]
+                        # NVDEC does the heavy lifting; the CPU fallback keeps a multi-threaded decoder
+                        decode_args = hw_decode_input_args() or ["-threads", "8"]
+                        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", *decode_args, "-i", "pipe:0", "-an"]
                         if skip_sec > 0:
                             cmd += ["-ss", str(skip_sec)]
                         cmd += [
@@ -775,7 +792,6 @@ class EntranceMonitorWorker:
                             stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
-                            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
                         )
 
                         def _pump() -> None:
@@ -811,13 +827,13 @@ class EntranceMonitorWorker:
                 logger.info("Door backfill HTTP /download fallback to RTSP (%s)", exc)
 
         pb_url = self.nvr.build_playback_rtsp_url(ch_id, clip_start, clip_end)
+        hw_args = hw_decode_input_args()
         cmd = [
             "ffmpeg",
             "-hide_banner",
             "-loglevel",
             "error",
-            "-threads",
-            "4",
+            *(hw_args or ["-threads", "4"]),
             "-rtsp_transport",
             "tcp",
             "-timeout",
@@ -840,7 +856,6 @@ class EntranceMonitorWorker:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": ""},
         )
         return self._consume_raw_frames(
             proc,

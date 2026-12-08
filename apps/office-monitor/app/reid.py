@@ -1,9 +1,8 @@
-"""Pure-CPU face recognition (SCRFD + ArcFace) and clothing Re-ID (MobileNetV3 + CIELAB)."""
+"""Face recognition (SCRFD + ArcFace R50) and clothing Re-ID (YoutuReID) on ONNX Runtime (CUDA or CPU)."""
 
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import uuid
 from datetime import datetime
@@ -16,10 +15,16 @@ import onnxruntime as ort
 
 from .config import Settings
 from .db import Database
-
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+from .onnx_session import create_session
 
 logger = logging.getLogger(__name__)
+
+FACE_MODEL = "w600k_r50"
+BODY_MODEL = "youtu_reid_2021nov"
+# A positive identification also needs this gap over the second-best *other* person.
+MATCH_MARGIN = 0.04
+_NO_SIM = -1.0
+
 
 # Standard ArcFace 112x112 5-point facial alignment template
 _ARCFACE_DST = np.array(
@@ -81,13 +86,7 @@ class SCRFDFaceDetector:
         self.loaded = False
         if onnx_path.exists():
             try:
-                opts = ort.SessionOptions()
-                opts.intra_op_num_threads = 4
-                self._sess = ort.InferenceSession(
-                    str(onnx_path),
-                    sess_options=opts,
-                    providers=["CPUExecutionProvider"],
-                )
+                self._sess = create_session(onnx_path, cpu_threads=2)
                 self._input_name = self._sess.get_inputs()[0].name
                 self.loaded = True
                 logger.info("Loaded SCRFD face detector from %s", onnx_path)
@@ -247,7 +246,7 @@ class SCRFDFaceDetector:
 
 
 class ArcFaceEmbedder:
-    """ArcFace MobileFaceNet (w600k_mbf.onnx) 512-d L2-normalized embedding extractor."""
+    """ArcFace ResNet-50 (w600k_r50.onnx) 512-d L2-normalized embedding extractor."""
 
     def __init__(self, onnx_path: Path) -> None:
         self.onnx_path = onnx_path
@@ -257,13 +256,7 @@ class ArcFaceEmbedder:
         self.loaded = False
         if onnx_path.exists():
             try:
-                opts = ort.SessionOptions()
-                opts.intra_op_num_threads = 4
-                self._sess = ort.InferenceSession(
-                    str(onnx_path),
-                    sess_options=opts,
-                    providers=["CPUExecutionProvider"],
-                )
+                self._sess = create_session(onnx_path, cpu_threads=4)
                 self._input_name = self._sess.get_inputs()[0].name
                 self.loaded = True
                 logger.info("Loaded ArcFace embedder from %s", onnx_path)
@@ -286,10 +279,10 @@ class ArcFaceEmbedder:
 
 
 class BodyReIDEmbedder:
-    """MobileNetV3-Large 3-stripe appearance + upper/lower CIELAB color Re-ID embedder."""
+    """YoutuReID (person_reid_youtu_2021nov) 768-d L2-normalized whole-body appearance embedder."""
 
-    _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 3, 1, 1)
-    _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 3, 1, 1)
+    _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32).reshape(1, 1, 3)
+    _STD = np.array([0.229, 0.224, 0.225], dtype=np.float32).reshape(1, 1, 3)
 
     def __init__(self, onnx_path: Path) -> None:
         self.onnx_path = onnx_path
@@ -299,26 +292,12 @@ class BodyReIDEmbedder:
         self.loaded = False
         if onnx_path.exists():
             try:
-                opts = ort.SessionOptions()
-                opts.intra_op_num_threads = 4
-                self._sess = ort.InferenceSession(
-                    str(onnx_path),
-                    sess_options=opts,
-                    providers=["CPUExecutionProvider"],
-                )
+                self._sess = create_session(onnx_path, cpu_threads=3)
                 self._input_name = self._sess.get_inputs()[0].name
                 self.loaded = True
-                logger.info("Loaded MobileNetV3 Re-ID embedder from %s", onnx_path)
+                logger.info("Loaded YoutuReID embedder from %s", onnx_path)
             except Exception as exc:
                 logger.warning("Failed to load BodyReID %s: %s", onnx_path, exc)
-
-    @staticmethod
-    def _lab_hist(crop_bgr: np.ndarray) -> np.ndarray:
-        if crop_bgr is None or crop_bgr.size == 0:
-            return np.zeros(256, dtype=np.float32)
-        lab = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2LAB)
-        hist = cv2.calcHist([lab], [0, 1, 2], None, [4, 8, 8], [0, 256, 0, 256, 0, 256])
-        return _l2_normalize(hist.flatten().astype(np.float32))
 
     def embed(self, person_bgr: np.ndarray) -> np.ndarray | None:
         if not self.loaded or self._sess is None or person_bgr is None or person_bgr.size == 0:
@@ -330,23 +309,15 @@ class BodyReIDEmbedder:
         # Trim 8% left/right edges to suppress floor/wall background pixels
         dx = max(0, int(round(pw * 0.08)))
         core = person_bgr[:, dx : max(dx + 4, pw - dx)]
-        ch, cw = core.shape[:2]
 
         resized = cv2.resize(core, (128, 256), interpolation=cv2.INTER_LINEAR)
         rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
-        nchw = rgb.transpose(2, 0, 1)[None, :, :, :]
-        nchw = ((nchw - self._MEAN) / self._STD).astype(np.float32)
+        rgb = (rgb - self._MEAN) / self._STD
+        nchw = np.ascontiguousarray(rgb.transpose(2, 0, 1)[None, :, :, :], dtype=np.float32)
 
         with self._lock:
-            deep = self._sess.run(None, {self._input_name: nchw})[0][0].astype(np.float32)
-        deep = _l2_normalize(deep)
-
-        upper = core[int(ch * 0.18) : max(int(ch * 0.18) + 2, int(ch * 0.52)), :]
-        lower = core[int(ch * 0.52) : max(int(ch * 0.52) + 2, int(ch * 0.86)), :]
-        lab_vec = _l2_normalize(np.concatenate([self._lab_hist(upper), self._lab_hist(lower)], axis=0))
-
-        combined = np.concatenate([0.80 * deep, 0.60 * lab_vec], axis=0)
-        return _l2_normalize(combined)
+            out = self._sess.run(None, {self._input_name: nchw})[0]
+        return _l2_normalize(np.asarray(out[0], dtype=np.float32).reshape(-1))
 
 
 class PersonRecognitionEngine:
@@ -357,8 +328,13 @@ class PersonRecognitionEngine:
         self.db = db
         models = settings.models_path
         self.face_det = SCRFDFaceDetector(models / "face" / "det_500m.onnx")
-        self.face_emb = ArcFaceEmbedder(models / "face" / "w600k_mbf.onnx")
-        self.body_emb = BodyReIDEmbedder(models / "reid" / "reid_mv3.onnx")
+        self.face_emb = ArcFaceEmbedder(models / "face" / "w600k_r50.onnx")
+        self.body_emb = BodyReIDEmbedder(models / "reid" / "youtu_reid.onnx")
+        threading.Thread(
+            target=self._migrate_legacy_embeddings,
+            name="reid-embedding-migration",
+            daemon=True,
+        ).start()
 
     @property
     def face_loaded(self) -> bool:
@@ -367,6 +343,98 @@ class PersonRecognitionEngine:
     @property
     def reid_loaded(self) -> bool:
         return self.body_emb.loaded
+
+    def _today_str(self) -> str:
+        return datetime.now(self.settings.tz).strftime("%Y-%m-%d")
+
+    def _presence_at(self, date_str: str, event_dt: datetime) -> dict[int, dict[str, Any]]:
+        """In/out state per person as of `event_dt`: live status for today, replayed door events for past days."""
+        if date_str == self._today_str():
+            return {int(p["id"]): p for p in self.db.list_persons()}
+        cutoff = event_dt.isoformat(timespec="seconds")
+        presence: dict[int, dict[str, Any]] = {}
+        for ev in reversed(self.db.list_door_events(date_str, limit=10000)):
+            if ev["event_time"] >= cutoff:
+                break
+            pid = int(ev["person_id"])
+            presence[pid] = {
+                "id": pid,
+                "name": ev["person_name"],
+                "status": ev["direction"],
+                "last_seen_at": ev["event_time"],
+            }
+        return presence
+
+    def _load_stored_image(self, rel_path: str) -> np.ndarray | None:
+        """Read an image saved by _save_jpeg (paths are stored relative to DATA_DIR, e.g. 'persons/...')."""
+        if not rel_path:
+            return None
+        full_path = self.settings.data_path / rel_path
+        if not full_path.is_file():
+            return None
+        return cv2.imread(str(full_path), cv2.IMREAD_COLOR)
+
+    def _embed_stored_face(self, img_bgr: np.ndarray) -> np.ndarray | None:
+        """Re-detect, align and embed a stored (tightly cropped) face image."""
+        h, w = img_bgr.shape[:2]
+        # Stored crops are mostly face; a border restores the context SCRFD's anchors expect.
+        pad = max(h, w) // 2
+        padded = cv2.copyMakeBorder(img_bgr, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(0, 0, 0))
+        faces = self.face_det.detect(padded, conf_thresh=0.30)
+        if not faces:
+            return None
+        aligned = self.face_det.align_face_112(padded, faces[0]["kps"])
+        if aligned is None:
+            return None
+        return self.face_emb.embed(aligned)
+
+    def _migrate_legacy_embeddings(self) -> None:
+        """Re-embed templates produced by older models from their saved images, or drop them."""
+        try:
+            self._migrate_face_rows()
+            self._migrate_body_rows()
+        except Exception:
+            logger.exception("Legacy embedding migration failed")
+
+    def _migrate_face_rows(self) -> None:
+        rows = self.db.list_embeddings_with_other_model("face", FACE_MODEL)
+        if not rows:
+            return
+        if not self.face_loaded:
+            logger.warning("Face models not loaded; keeping %d legacy face templates unmigrated", len(rows))
+            return
+        migrated = dropped = 0
+        for r in rows:
+            img = self._load_stored_image(r["image_path"])
+            vec = self._embed_stored_face(img) if img is not None else None
+            if vec is None:
+                self.db.delete_embedding(int(r["id"]))
+                dropped += 1
+                continue
+            self.db.replace_embedding_vector(int(r["id"]), vec.astype(np.float32).tobytes(), FACE_MODEL)
+            migrated += 1
+        logger.info("Face template migration to %s: %d re-embedded, %d dropped", FACE_MODEL, migrated, dropped)
+
+    def _migrate_body_rows(self) -> None:
+        rows = self.db.list_embeddings_with_other_model("body_day", BODY_MODEL)
+        if not rows:
+            return
+        today = self._today_str()
+        migrated = dropped = 0
+        for r in rows:
+            vec: np.ndarray | None = None
+            # Outfit templates are only valid for their own day; older days are simply dropped.
+            if r["date_str"] == today and self.reid_loaded:
+                img = self._load_stored_image(r["image_path"])
+                if img is not None:
+                    vec = self.body_emb.embed(img)
+            if vec is None:
+                self.db.delete_embedding(int(r["id"]))
+                dropped += 1
+                continue
+            self.db.replace_embedding_vector(int(r["id"]), vec.astype(np.float32).tobytes(), BODY_MODEL)
+            migrated += 1
+        logger.info("Body template migration to %s: %d re-embedded, %d dropped", BODY_MODEL, migrated, dropped)
 
     def _save_jpeg(self, rel_path: str, img_bgr: np.ndarray, *, quality: int = 88) -> str:
         full_path = self.settings.persons_path / rel_path
@@ -478,6 +546,7 @@ class PersonRecognitionEngine:
             person_id=person_id,
             kind="face",
             vector_bytes=emb.astype(np.float32).tobytes(),
+            model=FACE_MODEL,
             quality=score,
             image_path=rel,
             source=source,
@@ -487,40 +556,47 @@ class PersonRecognitionEngine:
             self.db.update_person(person_id, avatar_path=rel)
         return {"face_quality": round(score, 3), "image_url": f"/api/people/images/{rel}" if rel else ""}
 
-    def _match_embedding(
-        self,
-        vec: np.ndarray,
-        rows: list[dict[str, Any]],
-        *,
-        prefer_status: str | None = None,
-    ) -> tuple[int | None, str, float]:
-        if vec is None or not rows:
-            return None, "", 0.0
-        best_per_person: dict[int, tuple[float, str, str]] = {}
+    @staticmethod
+    def _best_sim_per_person(vec: np.ndarray | None, rows: list[dict[str, Any]]) -> dict[int, tuple[float, str]]:
+        """Max cosine similarity per person over that person's templates."""
+        out: dict[int, tuple[float, str]] = {}
+        if vec is None:
+            return out
         for r in rows:
-            pid = int(r["person_id"])
             stored = np.frombuffer(r["vector_blob"], dtype=np.float32)
             if stored.size != vec.size:
                 continue
             sim = float(np.dot(vec, stored))
-            prev = best_per_person.get(pid)
+            pid = int(r["person_id"])
+            prev = out.get(pid)
             if prev is None or sim > prev[0]:
-                best_per_person[pid] = (sim, r["person_name"], r["person_status"])
+                out[pid] = (sim, r["person_name"])
+        return out
 
-        if not best_per_person:
-            return None, "", 0.0
+    @staticmethod
+    def _rank(sims: dict[int, tuple[float, str]]) -> tuple[int | None, str, float, float]:
+        """Return (best person, name, best sim, second-best sim of another person)."""
+        best_pid: int | None = None
+        best_name = ""
+        best = _NO_SIM
+        second = _NO_SIM
+        for pid, (sim, name) in sims.items():
+            if best_pid is None or sim > best:
+                if best_pid is not None:
+                    second = max(second, best)
+                best_pid, best_name, best = pid, name, sim
+            else:
+                second = max(second, sim)
+        return best_pid, best_name, best, second
 
-        candidates = list(best_per_person.items())
-        if prefer_status:
-            preferred = [(pid, info) for pid, info in candidates if info[2] == prefer_status]
-            if preferred:
-                preferred.sort(key=lambda x: x[1][0], reverse=True)
-                pid, (sim, name, _) = preferred[0]
-                return pid, name, sim
+    def _match_embedding(
+        self, vec: np.ndarray | None, rows: list[dict[str, Any]]
+    ) -> tuple[int | None, str, float, float]:
+        return self._rank(self._best_sim_per_person(vec, rows))
 
-        candidates.sort(key=lambda x: x[1][0], reverse=True)
-        pid, (sim, name, _) = candidates[0]
-        return pid, name, sim
+    @staticmethod
+    def _is_confident(best: float, second: float, threshold: float) -> bool:
+        return best >= threshold and (best - second) >= MATCH_MARGIN
 
     def identify_door_crossing(
         self,
@@ -536,80 +612,82 @@ class PersonRecognitionEngine:
         door_config: dict[str, Any],
     ) -> dict[str, Any]:
         """Identify a person crossing D6 in/out using Face ID + same-day outfit Re-ID."""
-        face_thresh = float(door_config.get("face_threshold", 0.42))
-        reid_thresh = float(door_config.get("reid_threshold", 0.62))
+        face_thresh = float(door_config.get("face_threshold", 0.36))
+        reid_thresh = float(door_config.get("reid_threshold", 0.50))
+        usable_face = face_vec is not None and face_score >= 0.45
 
         person_id: int | None = None
         person_name = ""
         match_method = "new_unknown"
         match_score = 0.0
 
-        face_rows = self.db.list_embeddings_by_kind("face")
+        face_rows = self.db.list_embeddings_by_kind("face", model=FACE_MODEL)
         pids_with_face = {int(r["person_id"]) for r in face_rows}
-        face_sim_by_pid: dict[int, float] = {}
-        if face_vec is not None:
-            for r in face_rows:
-                pid_r = int(r["person_id"])
-                stored = np.frombuffer(r["vector_blob"], dtype=np.float32)
-                if stored.size != face_vec.size:
-                    continue
-                sim = float(np.dot(face_vec, stored))
-                if pid_r not in face_sim_by_pid or sim > face_sim_by_pid[pid_r]:
-                    face_sim_by_pid[pid_r] = sim
+        face_sims = self._best_sim_per_person(face_vec, face_rows)
 
-        # 1. Face matching first when a decent face is captured
-        if face_vec is not None and face_score >= 0.45:
-            pid, pname, f_sim = self._match_embedding(face_vec, face_rows)
-            if pid is not None and f_sim >= face_thresh:
+        # 1. Face against every enrolled person (reliable enough to override a stale in/out status)
+        if usable_face:
+            pid, pname, f_sim, f_second = self._rank(face_sims)
+            if pid is not None and self._is_confident(f_sim, f_second, face_thresh):
                 person_id, person_name = pid, pname
                 match_method, match_score = "face", f_sim
 
-        # 2. Same-day clothing Re-ID fallback (crucial for exit back-views)
         body_rows: list[dict[str, Any]] = []
         if body_vec is not None:
-            body_rows = self.db.list_embeddings_by_kind("body_day", date_str=date_str)
+            body_rows = self.db.list_embeddings_by_kind("body_day", model=BODY_MODEL, date_str=date_str)
 
-        if person_id is None and body_vec is not None and body_rows:
-            candidate_body_rows = body_rows
-            if face_vec is not None and face_score >= 0.48:
-                min_compat = max(0.28, face_thresh - 0.12)
-                candidate_body_rows = [
-                    r
-                    for r in body_rows
-                    if int(r["person_id"]) not in pids_with_face
-                    or face_sim_by_pid.get(int(r["person_id"]), -1.0) >= min_compat
-                ]
+        # Outfit candidates must not contradict a decent face capture
+        candidate_body_rows = body_rows
+        if face_vec is not None and face_score >= 0.48:
+            min_compat = max(0.15, face_thresh - 0.20)
+            candidate_body_rows = [
+                r
+                for r in body_rows
+                if int(r["person_id"]) not in pids_with_face
+                or face_sims.get(int(r["person_id"]), (_NO_SIM, ""))[0] >= min_compat
+            ]
 
-            if direction == "out":
-                # Prioritize matching among people currently marked IN office
-                pid, pname, b_sim = self._match_embedding(body_vec, candidate_body_rows, prefer_status="in")
-                if pid is not None and b_sim >= max(0.45, reid_thresh - 0.04):
+        presence = self._presence_at(date_str, event_dt) if person_id is None else {}
+
+        if person_id is None and direction == "out":
+            # Someone leaving must be one of the people inside: never mint a new unknown while anyone is IN.
+            in_persons = [p for p in presence.values() if p["status"] == "in"]
+            if in_persons:
+                in_ids = {int(p["id"]) for p in in_persons}
+                in_face = {pid: v for pid, v in face_sims.items() if pid in in_ids}
+                in_body = self._best_sim_per_person(
+                    body_vec, [r for r in candidate_body_rows if int(r["person_id"]) in in_ids]
+                )
+                if usable_face:
+                    pid, pname, f_sim, f_second = self._rank(in_face)
+                    if pid is not None and self._is_confident(f_sim, f_second, face_thresh):
+                        person_id, person_name = pid, pname
+                        match_method, match_score = "face", f_sim
+                if person_id is None:
+                    pid, pname, b_sim, b_second = self._rank(in_body)
+                    if pid is not None and self._is_confident(b_sim, b_second, reid_thresh):
+                        person_id, person_name = pid, pname
+                        match_method, match_score = "reid_day", b_sim
+                if person_id is None:
+                    combined = dict(in_body)
+                    for pid, (sim, name) in in_face.items():
+                        if pid not in combined or sim > combined[pid][0]:
+                            combined[pid] = (sim, name)
+                    pid, pname, g_sim, _ = self._rank(combined)
+                    if pid is None:
+                        # No comparable template at all: the stalest presence most likely already left.
+                        stale = min(in_persons, key=lambda p: (p.get("last_seen_at") or "", int(p["id"])))
+                        pid, pname, g_sim = int(stale["id"]), stale["name"], 0.0
                     person_id, person_name = pid, pname
-                    match_method, match_score = "reid_day", b_sim
-                else:
-                    pid2, pname2, b_sim2 = self._match_embedding(body_vec, candidate_body_rows)
-                    if pid2 is not None and b_sim2 >= reid_thresh:
-                        person_id, person_name = pid2, pname2
-                        match_method, match_score = "reid_day", b_sim2
-            else:
-                # For entry, prefer people currently OUT (returning colleagues) and avoid collapsing
-                # multiple distinct IN arrivals with similar coats into one cluster.
-                in_reid_thresh = min(0.85, reid_thresh + (0.06 if face_vec is not None else 0.0))
-                out_rows = [r for r in candidate_body_rows if r.get("person_status") == "out"]
-                pid, pname, b_sim = self._match_embedding(body_vec, out_rows)
-                if pid is not None and b_sim >= in_reid_thresh:
-                    person_id, person_name = pid, pname
-                    match_method, match_score = "reid_day", b_sim
-                else:
-                    no_face_in_rows = [
-                        r
-                        for r in candidate_body_rows
-                        if r.get("person_status") == "in" and int(r["person_id"]) not in pids_with_face
-                    ]
-                    pid2, pname2, b_sim2 = self._match_embedding(body_vec, no_face_in_rows)
-                    if pid2 is not None and b_sim2 >= max(0.84, reid_thresh + 0.20):
-                        person_id, person_name = pid2, pname2
-                        match_method, match_score = "reid_day", b_sim2
+                    match_method, match_score = "reid_guess", g_sim
+
+        if person_id is None and direction != "out" and candidate_body_rows:
+            # Entry: only returning colleagues (currently OUT) may be re-identified by outfit.
+            out_rows = [r for r in candidate_body_rows if presence.get(int(r["person_id"]), {}).get("status") == "out"]
+            pid, pname, b_sim, b_second = self._match_embedding(body_vec, out_rows)
+            if pid is not None and self._is_confident(b_sim, b_second, min(0.90, reid_thresh + 0.05)):
+                person_id, person_name = pid, pname
+                match_method, match_score = "reid_day", b_sim
 
         # 3. Create new unknown cluster if unmatched
         ts_tag = event_dt.strftime("%H%M%S")
@@ -630,42 +708,46 @@ class PersonRecognitionEngine:
         if body_crop is not None and body_crop.size > 0:
             snap_rel = self._save_jpeg(f"events/{date_str}/p{person_id}_{ts_tag}_{uid}_body.jpg", body_crop)
 
-        # Save / update templates (prevent Re-ID-only merges from poisoning existing face clusters)
-        allow_face_save = (
-            face_vec is not None
-            and face_score >= 0.56
-            and (match_method in ("face", "new_unknown") or person_id not in pids_with_face)
-        )
-        if allow_face_save:
-            self.db.add_person_embedding(
-                person_id=person_id,
-                kind="face",
-                vector_bytes=face_vec.astype(np.float32).tobytes(),
-                date_str="",
-                quality=face_score,
-                image_path=face_rel,
-                source="door",
+        # Guessed assignments never feed templates or avatars (they would poison the clusters).
+        if match_method != "reid_guess":
+            # Save / update templates (prevent Re-ID-only merges from poisoning existing face clusters)
+            allow_face_save = (
+                face_vec is not None
+                and face_score >= 0.56
+                and (match_method in ("face", "new_unknown") or person_id not in pids_with_face)
             )
-        person_body_count = sum(1 for r in body_rows if int(r["person_id"]) == person_id)
-        if body_vec is not None and (match_method != "reid_day" or person_body_count < 4):
-            q_body = 0.8 + min(0.2, face_score * 0.2) if direction == "in" else 0.7
-            self.db.add_person_embedding(
-                person_id=person_id,
-                kind="body_day",
-                vector_bytes=body_vec.astype(np.float32).tobytes(),
-                date_str=date_str,
-                quality=q_body,
-                image_path=snap_rel,
-                source="door",
-            )
+            if allow_face_save:
+                self.db.add_person_embedding(
+                    person_id=person_id,
+                    kind="face",
+                    vector_bytes=face_vec.astype(np.float32).tobytes(),
+                    model=FACE_MODEL,
+                    date_str="",
+                    quality=face_score,
+                    image_path=face_rel,
+                    source="door",
+                )
+            person_body_count = sum(1 for r in body_rows if int(r["person_id"]) == person_id)
+            if body_vec is not None and (match_method != "reid_day" or person_body_count < 4):
+                q_body = 0.8 + min(0.2, face_score * 0.2) if direction == "in" else 0.7
+                self.db.add_person_embedding(
+                    person_id=person_id,
+                    kind="body_day",
+                    vector_bytes=body_vec.astype(np.float32).tobytes(),
+                    model=BODY_MODEL,
+                    date_str=date_str,
+                    quality=q_body,
+                    image_path=snap_rel,
+                    source="door",
+                )
 
-        # Upgrade avatar if missing or replace body avatar with clean face crop
-        p_curr = self.db.get_person(person_id)
-        if p_curr:
-            if face_rel and (not p_curr["avatar_path"] or "_body.jpg" in p_curr["avatar_path"]):
-                self.db.update_person(person_id, avatar_path=face_rel)
-            elif not p_curr["avatar_path"] and snap_rel:
-                self.db.update_person(person_id, avatar_path=snap_rel)
+            # Upgrade avatar if missing or replace body avatar with clean face crop
+            p_curr = self.db.get_person(person_id)
+            if p_curr:
+                if face_rel and (not p_curr["avatar_path"] or "_body.jpg" in p_curr["avatar_path"]):
+                    self.db.update_person(person_id, avatar_path=face_rel)
+                elif not p_curr["avatar_path"] and snap_rel:
+                    self.db.update_person(person_id, avatar_path=snap_rel)
 
         return {
             "person_id": person_id,
@@ -686,19 +768,19 @@ class PersonRecognitionEngine:
         door_config: dict[str, Any],
     ) -> dict[str, Any] | None:
         """Match an office-zone person against known faces or same-day entrance outfits (no new unknown creation)."""
-        face_thresh = float(door_config.get("face_threshold", 0.42))
-        reid_thresh = float(door_config.get("reid_threshold", 0.62))
+        face_thresh = float(door_config.get("face_threshold", 0.36))
+        reid_thresh = float(door_config.get("reid_threshold", 0.50))
 
         if face_vec is not None and face_score >= 0.45:
-            face_rows = self.db.list_embeddings_by_kind("face")
-            pid, pname, f_sim = self._match_embedding(face_vec, face_rows)
-            if pid is not None and f_sim >= face_thresh:
+            face_rows = self.db.list_embeddings_by_kind("face", model=FACE_MODEL)
+            pid, pname, f_sim, f_second = self._match_embedding(face_vec, face_rows)
+            if pid is not None and self._is_confident(f_sim, f_second, face_thresh):
                 return {"person_id": pid, "person_name": pname, "match_method": "face", "match_score": round(f_sim, 3)}
 
         if body_vec is not None:
-            body_rows = self.db.list_embeddings_by_kind("body_day", date_str=date_str)
-            pid, pname, b_sim = self._match_embedding(body_vec, body_rows, prefer_status="in")
-            if pid is not None and b_sim >= reid_thresh:
+            body_rows = self.db.list_embeddings_by_kind("body_day", model=BODY_MODEL, date_str=date_str)
+            pid, pname, b_sim, b_second = self._match_embedding(body_vec, body_rows)
+            if pid is not None and self._is_confident(b_sim, b_second, reid_thresh):
                 return {"person_id": pid, "person_name": pname, "match_method": "reid_day", "match_score": round(b_sim, 3)}
 
         return None

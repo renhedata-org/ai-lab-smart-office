@@ -1,5 +1,5 @@
 import { History, MessageSquareText, Play } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button/base";
 import {
@@ -20,12 +20,76 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
+/** A marker stays highlighted from this long before it until this long after it ends. */
+const MARKER_NEAR_SEC = 15;
+const NO_MARKERS: TranscriptMarkerItem[] = [];
+
 interface PlaybackPanelProps {
   date: string;
   channels: ChannelItem[];
   jumpTarget: PlaybackJumpTarget | null;
   onToast: (title: string, status?: "info" | "success" | "error") => void;
 }
+
+/** Index of the marker being played (markers sorted by start_sec), or -1. */
+function findActiveMarker(markers: TranscriptMarkerItem[], wallSec: number): number {
+  // Last marker whose window has started: start_sec - NEAR <= wallSec.
+  let lo = 0;
+  let hi = markers.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (markers[mid].start_sec - MARKER_NEAR_SEC <= wallSec) {
+      idx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (idx < 0) return -1;
+  const m = markers[idx];
+  return wallSec <= m.start_sec + Math.max(0, m.duration_sec) + MARKER_NEAR_SEC ? idx : -1;
+}
+
+const MarkerRow = memo(function MarkerRow({
+  startSec,
+  durationSec,
+  text,
+  active,
+  onReplay,
+}: {
+  startSec: number;
+  durationSec: number;
+  text: string;
+  active: boolean;
+  onReplay: (startSec: number) => void;
+}) {
+  return (
+    <div
+      className={cn(
+        "space-y-1.5 rounded-xl border p-3 text-xs transition-colors [contain-intrinsic-size:auto_84px] [content-visibility:auto]",
+        active ? "border-primary bg-primary/10" : "border-border bg-muted/25",
+      )}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <AnimatedBadge status={active ? "success" : "info"} size="sm" showIcon={false}>
+          {formatSecOfDay(startSec)} · {durationSec.toFixed(1)}s
+        </AnimatedBadge>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onClick={() => onReplay(startSec)}
+          className="h-7 rounded-lg px-2 text-[11px]"
+        >
+          <Play className="size-3" />
+          从此处回看
+        </Button>
+      </div>
+      <p className="leading-relaxed text-foreground">{text}</p>
+    </div>
+  );
+});
 
 export function PlaybackPanel({
   date,
@@ -36,8 +100,9 @@ export function PlaybackPanel({
   const [selectedChannelId, setSelectedChannelId] = useState<number>(
     () => jumpTarget?.channelId ?? channels[0]?.channel_id ?? 1,
   );
-  const [markers, setMarkers] = useState<TranscriptMarkerItem[]>([]);
-  const [activeWallSec, setActiveWallSec] = useState(0);
+  // Sorted by start_sec; the binary search below depends on it.
+  const [markers, setMarkers] = useState<TranscriptMarkerItem[]>(NO_MARKERS);
+  const [activeMarkerIdx, setActiveMarkerIdx] = useState(-1);
   const [activeDate, setActiveDate] = useState(jumpTarget?.date || date);
   const [localJump, setLocalJump] = useState<{ date: string; sec: number; nonce: number } | null>(
     () =>
@@ -45,6 +110,10 @@ export function PlaybackPanel({
         ? { date: jumpTarget.date, sec: jumpTarget.sec, nonce: jumpTarget.nonce }
         : null,
   );
+  const markersSourceRef = useRef<TranscriptMarkerItem[] | null>(null);
+  const sortedMarkersRef = useRef<TranscriptMarkerItem[]>(NO_MARKERS);
+  const activeDateRef = useRef(activeDate);
+  activeDateRef.current = activeDate;
 
   useEffect(() => {
     if (!jumpTarget) return;
@@ -59,6 +128,8 @@ export function PlaybackPanel({
   const activeChannel =
     channels.find((c) => c.channel_id === selectedChannelId) ?? channels[0];
 
+  // Called about once per second while playing. Only a change of the active
+  // marker index (or of the marker data) reaches React state.
   const handlePlaybackSync = useCallback(
     (info: {
       date: string;
@@ -66,13 +137,24 @@ export function PlaybackPanel({
       data: NvrRecordingsResponse | null;
     }) => {
       setActiveDate(info.date);
-      setActiveWallSec(info.currentWallSec);
-      if (info.data) {
-        setMarkers(info.data.transcript_markers);
+      if (info.data && info.data.transcript_markers !== markersSourceRef.current) {
+        markersSourceRef.current = info.data.transcript_markers;
+        const sorted = [...info.data.transcript_markers].sort((a, b) => a.start_sec - b.start_sec);
+        sortedMarkersRef.current = sorted;
+        setMarkers(sorted);
       }
+      setActiveMarkerIdx(findActiveMarker(sortedMarkersRef.current, info.currentWallSec));
     },
     [],
   );
+
+  const handleReplay = useCallback((startSec: number) => {
+    setLocalJump({
+      date: activeDateRef.current,
+      sec: Math.max(0, startSec - 5),
+      nonce: Date.now(),
+    });
+  }, []);
 
   if (!activeChannel) {
     return (
@@ -151,47 +233,16 @@ export function PlaybackPanel({
                   所选日期在通道 D{activeChannel.channel_id} 暂无语音转写记录；可直接拖动左侧绿色录像时间轴任意回看画面。
                 </div>
               ) : (
-                markers.map((m) => {
-                  const isNear = Math.abs(activeWallSec - m.start_sec) <= 15;
-                  return (
-                    <div
-                      key={m.id}
-                      className={cn(
-                        "space-y-1.5 rounded-xl border p-3 text-xs transition-colors",
-                        isNear
-                          ? "border-primary bg-primary/10"
-                          : "border-border bg-muted/25",
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <AnimatedBadge
-                          status={isNear ? "success" : "info"}
-                          size="sm"
-                          showIcon={false}
-                        >
-                          {formatSecOfDay(m.start_sec)} · {m.duration_sec.toFixed(1)}s
-                        </AnimatedBadge>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onClick={() =>
-                            setLocalJump({
-                              date: activeDate,
-                              sec: Math.max(0, m.start_sec - 5),
-                              nonce: Date.now(),
-                            })
-                          }
-                          className="h-7 rounded-lg px-2 text-[11px]"
-                        >
-                          <Play className="size-3" />
-                          从此处回看
-                        </Button>
-                      </div>
-                      <p className="leading-relaxed text-foreground">{m.text}</p>
-                    </div>
-                  );
-                })
+                markers.map((m, idx) => (
+                  <MarkerRow
+                    key={m.id}
+                    startSec={m.start_sec}
+                    durationSec={m.duration_sec}
+                    text={m.text}
+                    active={idx === activeMarkerIdx}
+                    onReplay={handleReplay}
+                  />
+                ))
               )}
             </div>
           </CardContent>

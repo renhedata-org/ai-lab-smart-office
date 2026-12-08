@@ -8,6 +8,9 @@ export interface DetectionBox {
   person_name?: string;
 }
 
+/** Normalized polygon (0..1 coordinates of the frame), at least 3 points. */
+export type IgnoreZone = [number, number][];
+
 export interface ChannelItem {
   channel_id: number;
   name: string;
@@ -15,8 +18,17 @@ export interface ChannelItem {
   count_enabled: boolean;
   audio_enabled: boolean;
   updated_at: string;
+  /** Temporally smoothed count (median of the last polls); totals use this. */
   count: number;
+  /** Counted boxes in the latest frame after min_conf + ignore zones. */
+  raw_count: number;
   boxes: DetectionBox[];
+  /** Boxes >= min_conf whose center lies inside an ignore polygon. */
+  ignored_boxes: DetectionBox[];
+  ignore_zones: IgnoreZone[];
+  /** Per-channel override; null = global default. */
+  min_conf: number | null;
+  effective_min_conf: number;
   inference_ms: number;
   vision_error: string;
   sampled_at: string;
@@ -26,12 +38,43 @@ export interface ChannelItem {
   audio_error: string;
 }
 
+export interface ChannelPatch {
+  name?: string;
+  zone?: string;
+  count_enabled?: boolean;
+  audio_enabled?: boolean;
+  ignore_zones?: IgnoreZone[];
+  /** Explicit null clears the override; omitted keeps it. */
+  min_conf?: number | null;
+}
+
 export interface OccupancySample {
   id: number;
   sampled_at: string;
   date_str: string;
   total_count: number;
   channel_counts: Record<string, number>;
+}
+
+export interface OccupancyChannelUpdate {
+  channel_id: number;
+  count: number;
+  raw_count: number;
+  boxes: DetectionBox[];
+  ignored_boxes: DetectionBox[];
+  inference_ms: number;
+  vision_error: string;
+  sampled_at: string;
+}
+
+/** Payload of the SSE `occupancy` event. */
+export interface OccupancyEvent {
+  sampled_at: string;
+  date_str: string;
+  total_count: number;
+  channel_counts: Record<string, number>;
+  sample: OccupancySample;
+  channels: OccupancyChannelUpdate[];
 }
 
 export interface TranscriptItem {
@@ -153,7 +196,8 @@ export interface DoorEventItem {
   event_time: string;
   channel_id: number;
   direction: "in" | "out" | string;
-  match_method: string;
+  /** `reid_guess` = low-confidence forced assignment of an OUT crossing. */
+  match_method: "face" | "reid_day" | "reid_guess" | "new_unknown" | (string & {});
   match_score: number;
   snapshot_path: string;
   snapshot_url: string;
@@ -354,10 +398,7 @@ export const api = {
     requestJson<{ sampled_at: string; total_count: number }>("/api/occupancy/refresh", {
       method: "POST",
     }),
-  patchChannel: (
-    channelId: number,
-    patch: Partial<Pick<ChannelItem, "name" | "zone" | "count_enabled" | "audio_enabled">>,
-  ) =>
+  patchChannel: (channelId: number, patch: ChannelPatch) =>
     requestJson<ChannelItem>(`/api/channels/${channelId}`, {
       method: "PATCH",
       body: JSON.stringify(patch),

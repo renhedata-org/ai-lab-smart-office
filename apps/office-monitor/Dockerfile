@@ -6,11 +6,50 @@ RUN npm install
 COPY frontend/ ./
 RUN npm run build
 
-FROM python:3.12-slim
+# Export/download-only stage: torch + ultralytics never reach the runtime image.
+FROM python:3.12-slim AS model-builder
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    CUDA_VISIBLE_DEVICES="" \
+    CUDA_VISIBLE_DEVICES=""
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl \
+    ca-certificates \
+    libgl1 \
+    libglib2.0-0 \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision \
+    && pip install --no-cache-dir \
+       "ultralytics>=8.3.0,<9.0.0" \
+       "onnx>=1.16.0,<2.0.0" \
+       "onnxruntime>=1.19.2,<2.0.0" \
+       onnxslim
+
+RUN mkdir -p /app/models/face /app/models/reid \
+    && curl -fsSL -L "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" \
+       -o /app/models/silero_vad.onnx \
+    && curl -fsSL -L "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11s.pt" \
+       -o /tmp/yolo11s.pt \
+    && cd /tmp \
+    && python3 -c "from ultralytics import YOLO; m = YOLO('/tmp/yolo11s.pt'); out = m.export(format='onnx', imgsz=960, dynamic=True); import shutil; shutil.move(str(out), '/app/models/yolo11s.onnx')" \
+    && rm -f /tmp/yolo11s.pt
+
+RUN curl -fsSL -L "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip" -o /tmp/buffalo_s.zip \
+    && curl -fsSL -L "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip" -o /tmp/buffalo_l.zip \
+    && python3 -c "exec('import zipfile\nfor zp, name in ((\"/tmp/buffalo_s.zip\", \"det_500m.onnx\"), (\"/tmp/buffalo_l.zip\", \"w600k_r50.onnx\")):\n    z = zipfile.ZipFile(zp)\n    member = next(n for n in z.namelist() if n.rsplit(\"/\", 1)[-1] == name)\n    open(f\"/app/models/face/{name}\", \"wb\").write(z.read(member))')" \
+    && rm -f /tmp/buffalo_s.zip /tmp/buffalo_l.zip \
+    && curl -fsSL -L "https://huggingface.co/opencv/person_reid_youtureid/resolve/main/person_reid_youtu_2021nov.onnx" \
+       -o /app/models/reid/youtu_reid.onnx
+
+FROM python:3.12-slim
+
+# NVIDIA_DRIVER_CAPABILITIES: "video" mounts the driver's NVDEC/NVENC libraries for FFmpeg.
+# Which GPU is visible is left to the container runtime (compose `deploy.resources` / Coolify GPU setting).
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility,video \
     TZ=Asia/Shanghai \
     DATA_DIR=/data \
     MODELS_DIR=/app/models
@@ -27,23 +66,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu torch torchvision \
-    && pip install --no-cache-dir -r /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
 
-RUN mkdir -p /app/models /data \
-    && curl -fsSL -L "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx" \
-       -o /app/models/silero_vad.onnx \
-    && curl -fsSL -L "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11s.pt" \
-       -o /tmp/yolo11s.pt \
-    && python3 -c "from ultralytics import YOLO; m = YOLO('/tmp/yolo11s.pt'); out = m.export(format='onnx', imgsz=960, dynamic=True); import shutil; shutil.move(str(out), '/app/models/yolo11s.onnx')" \
-    && rm -f /tmp/yolo11s.pt
-
-RUN mkdir -p /app/models/face /app/models/reid \
-    && curl -fsSL -L "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip" -o /tmp/buffalo_s.zip \
-    && python3 -c "import zipfile; z=zipfile.ZipFile('/tmp/buffalo_s.zip'); [open(f'/app/models/face/{n}','wb').write(z.read(n)) for n in ['det_500m.onnx','w600k_mbf.onnx']]" \
-    && rm -f /tmp/buffalo_s.zip \
-    && python3 -c "exec('import torch, torch.nn as nn, torch.nn.functional as F, torchvision.models as models\nclass StripeReID(nn.Module):\n    def __init__(self):\n        super().__init__()\n        self.backbone = models.mobilenet_v3_large(weights=models.MobileNet_V3_Large_Weights.DEFAULT).features\n    def forward(self, x):\n        f = self.backbone(x)\n        return F.normalize(torch.cat([f.mean(dim=(2,3)), f[:,:,0:3,:].mean(dim=(2,3)), f[:,:,3:5,:].mean(dim=(2,3)), f[:,:,5:8,:].mean(dim=(2,3))], dim=1), p=2, dim=1)\ntorch.onnx.export(StripeReID().eval(), torch.randn(1,3,256,128), \"/app/models/reid/reid_mv3.onnx\", input_names=[\"input\"], output_names=[\"embedding\"], dynamic_axes={\"input\":{0:\"batch\"},\"embedding\":{0:\"batch\"}}, opset_version=17, dynamo=False)')" \
-    && rm -rf /root/.cache/torch
+RUN mkdir -p /data
+COPY --from=model-builder /app/models /app/models
 
 COPY app /app/app
 COPY --from=frontend-builder /frontend/dist /app/static
