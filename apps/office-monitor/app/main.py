@@ -311,9 +311,19 @@ async def lifespan(app: FastAPI):
         db.close()
 
 
+class HashedAssetFiles(StaticFiles):
+    """Vite emits content-hashed file names under /assets, so they never change in place."""
+
+    async def get_response(self, path: str, scope: Any) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code == 200:
+            response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        return response
+
+
 app = FastAPI(title="Smart Office AI Hub", version="1.0.0", lifespan=lifespan)
 if (STATIC_DIR / "assets").exists():
-    app.mount("/assets", StaticFiles(directory=str(STATIC_DIR / "assets")), name="assets")
+    app.mount("/assets", HashedAssetFiles(directory=str(STATIC_DIR / "assets")), name="assets")
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -330,7 +340,8 @@ def _resolve_safe_recording_path(data_dir: Path, recordings_root: Path, rel_path
 
 @app.get("/", include_in_schema=False)
 def serve_index() -> FileResponse:
-    return FileResponse(str(STATIC_DIR / "index.html"))
+    # Always revalidate the entry page so a redeploy reaches clients immediately.
+    return FileResponse(str(STATIC_DIR / "index.html"), headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/health")

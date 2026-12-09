@@ -14,7 +14,7 @@ import {
   Undo2,
   UserCheck,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import {
   AnimatedToastStack,
@@ -30,13 +30,6 @@ import {
   MorphPopoverContent,
   MorphPopoverTrigger,
 } from "@/components/motion/popover-morph";
-import { AssistantPanel } from "@/components/office/assistant-panel";
-import { ConversationsPanel } from "@/components/office/conversations-panel";
-import { LoginScreen } from "@/components/office/login-screen";
-import { OverviewPanel } from "@/components/office/overview-panel";
-import { PeoplePanel } from "@/components/office/people-panel";
-import { PlaybackPanel } from "@/components/office/playback-panel";
-import { RecordingsPanel } from "@/components/office/recordings-panel";
 import {
   WorkspaceSidebar,
   type WorkspaceSidebarGroup,
@@ -62,6 +55,44 @@ import {
 import { cn } from "@/lib/utils";
 
 type SectionId = "overview" | "people" | "playback" | "conversations" | "recordings" | "assistant";
+
+// Each page ships as its own chunk; the shell and data layer stay in the entry.
+const panelLoaders = {
+  overview: () => import("@/components/office/overview-panel"),
+  people: () => import("@/components/office/people-panel"),
+  playback: () => import("@/components/office/playback-panel"),
+  conversations: () => import("@/components/office/conversations-panel"),
+  recordings: () => import("@/components/office/recordings-panel"),
+  assistant: () => import("@/components/office/assistant-panel"),
+} satisfies Record<SectionId, () => Promise<unknown>>;
+const OverviewPanel = lazy(() => panelLoaders.overview().then((m) => ({ default: m.OverviewPanel })));
+const PeoplePanel = lazy(() => panelLoaders.people().then((m) => ({ default: m.PeoplePanel })));
+const PlaybackPanel = lazy(() => panelLoaders.playback().then((m) => ({ default: m.PlaybackPanel })));
+const ConversationsPanel = lazy(() =>
+  panelLoaders.conversations().then((m) => ({ default: m.ConversationsPanel })),
+);
+const RecordingsPanel = lazy(() => panelLoaders.recordings().then((m) => ({ default: m.RecordingsPanel })));
+const AssistantPanel = lazy(() => panelLoaders.assistant().then((m) => ({ default: m.AssistantPanel })));
+const LoginScreen = lazy(() =>
+  import("@/components/office/login-screen").then((m) => ({ default: m.LoginScreen })),
+);
+
+/** Warm the remaining page chunks once the first page is on screen, so switching never waits. */
+function prefetchPanels() {
+  const run = () => {
+    for (const load of Object.values(panelLoaders)) load().catch(() => {});
+  };
+  if ("requestIdleCallback" in window) window.requestIdleCallback(run, { timeout: 4000 });
+  else setTimeout(run, 1500);
+}
+
+function CenteredLoader({ fullScreen = false }: { fullScreen?: boolean }) {
+  return (
+    <div className={cn("flex items-center justify-center", fullScreen ? "min-h-screen bg-bg" : "h-full")}>
+      <Loader variant="spinner" size={36} />
+    </div>
+  );
+}
 
 /** Sections that display door/person derived data and need refetches on those events. */
 function isPeopleSection(id: SectionId): boolean {
@@ -540,6 +571,11 @@ export default function App() {
     };
   }, [authState, flushPeopleRefresh]);
 
+  const dashboardReady = dashboard !== null;
+  useEffect(() => {
+    if (dashboardReady) prefetchPanels();
+  }, [dashboardReady]);
+
   const handleChannelUpdated = useCallback((updated: ChannelItem) => {
     setDashboard((prev) => {
       if (!prev) return prev;
@@ -607,22 +643,20 @@ export default function App() {
   );
 
   if (authState === "checking") {
-    return (
-      <div className="flex min-h-screen items-center justify-center bg-bg">
-        <Loader variant="spinner" size={36} />
-      </div>
-    );
+    return <CenteredLoader fullScreen />;
   }
 
   if (authState === "unauth") {
     return (
-      <LoginScreen
-        onSuccess={async () => {
-          setAuthState("authed");
-          api.me().then((res) => setUsername(res.username ?? "")).catch(() => {});
-          await fetchDashboard("");
-        }}
-      />
+      <Suspense fallback={<CenteredLoader fullScreen />}>
+        <LoginScreen
+          onSuccess={async () => {
+            setAuthState("authed");
+            api.me().then((res) => setUsername(res.username ?? "")).catch(() => {});
+            await fetchDashboard("");
+          }}
+        />
+      </Suspense>
     );
   }
 
@@ -782,62 +816,62 @@ export default function App() {
         header={headerNode}
         footer={footerNode}
       >
-        {!dashboard ? (
-          <div className="flex h-full items-center justify-center">
-            <Loader variant="spinner" size={36} />
-          </div>
-        ) : activeSection === "overview" ? (
-          <OverviewPanel
-            dashboard={dashboard}
-            onChannelUpdated={handleChannelUpdated}
-            onJumpToPlayback={handleJumpToVideo}
-            onToast={notify}
-          />
-        ) : activeSection === "people" ? (
-          <PeoplePanel
-            date={dashboard.date}
-            channels={dashboard.channels}
-            refreshSignal={peopleRefreshSignal}
-            onJumpToVideo={handleJumpToVideo}
-            onToast={notify}
-          />
-        ) : activeSection === "playback" ? (
-          <PlaybackPanel
-            date={dashboard.date}
-            channels={dashboard.channels}
-            jumpTarget={playbackJump}
-            onToast={notify}
-          />
-        ) : activeSection === "conversations" ? (
-          <ConversationsPanel
-            date={dashboard.date}
-            channels={dashboard.channels}
-            summary={dashboard.latest_summary}
-            transcripts={dashboard.transcripts}
-            onSummaryUpdated={(s) =>
-              setDashboard((prev) => (prev ? { ...prev, latest_summary: s } : prev))
-            }
-            onReload={() => fetchDashboard()}
-            onJumpToVideo={(channelId, iso) => handleJumpToVideo(channelId, iso)}
-            onToast={notify}
-          />
-        ) : activeSection === "recordings" ? (
-          <RecordingsPanel
-            date={dashboard.date}
-            channels={dashboard.channels}
-            recordings={dashboard.recordings}
-            jobs={dashboard.backfill_jobs}
-            onReload={() => fetchDashboard()}
-            onJumpToVideo={(channelId, iso) => handleJumpToVideo(channelId, iso)}
-            onToast={notify}
-          />
-        ) : (
-          <AssistantPanel
-            date={dashboard.date}
-            channels={dashboard.channels}
-            transcriptCount={dashboard.transcript_count}
-          />
-        )}
+        <Suspense fallback={<CenteredLoader />}>
+          {!dashboard ? (
+            <CenteredLoader />
+          ) : activeSection === "overview" ? (
+            <OverviewPanel
+              dashboard={dashboard}
+              onChannelUpdated={handleChannelUpdated}
+              onJumpToPlayback={handleJumpToVideo}
+              onToast={notify}
+            />
+          ) : activeSection === "people" ? (
+            <PeoplePanel
+              date={dashboard.date}
+              channels={dashboard.channels}
+              refreshSignal={peopleRefreshSignal}
+              onJumpToVideo={handleJumpToVideo}
+              onToast={notify}
+            />
+          ) : activeSection === "playback" ? (
+            <PlaybackPanel
+              date={dashboard.date}
+              channels={dashboard.channels}
+              jumpTarget={playbackJump}
+              onToast={notify}
+            />
+          ) : activeSection === "conversations" ? (
+            <ConversationsPanel
+              date={dashboard.date}
+              channels={dashboard.channels}
+              summary={dashboard.latest_summary}
+              transcripts={dashboard.transcripts}
+              onSummaryUpdated={(s) =>
+                setDashboard((prev) => (prev ? { ...prev, latest_summary: s } : prev))
+              }
+              onReload={() => fetchDashboard()}
+              onJumpToVideo={(channelId, iso) => handleJumpToVideo(channelId, iso)}
+              onToast={notify}
+            />
+          ) : activeSection === "recordings" ? (
+            <RecordingsPanel
+              date={dashboard.date}
+              channels={dashboard.channels}
+              recordings={dashboard.recordings}
+              jobs={dashboard.backfill_jobs}
+              onReload={() => fetchDashboard()}
+              onJumpToVideo={(channelId, iso) => handleJumpToVideo(channelId, iso)}
+              onToast={notify}
+            />
+          ) : (
+            <AssistantPanel
+              date={dashboard.date}
+              channels={dashboard.channels}
+              transcriptCount={dashboard.transcript_count}
+            />
+          )}
+        </Suspense>
       </WorkspaceSidebarShell>
 
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="bottom-right" />
