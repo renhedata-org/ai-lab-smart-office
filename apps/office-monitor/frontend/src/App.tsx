@@ -3,25 +3,33 @@ import {
   AudioLines,
   Bot,
   Camera,
+  ChevronsUpDown,
   History,
   LogOut,
+  Menu,
   MessageSquareText,
   Moon,
   RefreshCw,
   Sun,
+  Undo2,
   UserCheck,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import {
   AnimatedToastStack,
   useAnimatedToastStack,
 } from "@/components/motion/animated-toast-stack";
-import { AnimatedSidebarTrigger } from "@/components/motion/animated-sidebar";
+import { AnimatedSidebarTrigger, useAnimatedSidebar } from "@/components/motion/animated-sidebar";
 import { Button } from "@/components/motion/button/base";
 import { StatefulButton, type ButtonState } from "@/components/motion/button/stateful";
 import { Input } from "@/components/motion/input";
 import { Loader } from "@/components/motion/loader";
+import {
+  MorphPopover,
+  MorphPopoverContent,
+  MorphPopoverTrigger,
+} from "@/components/motion/popover-morph";
 import { AssistantPanel } from "@/components/office/assistant-panel";
 import { ConversationsPanel } from "@/components/office/conversations-panel";
 import { LoginScreen } from "@/components/office/login-screen";
@@ -29,17 +37,15 @@ import { OverviewPanel } from "@/components/office/overview-panel";
 import { PeoplePanel } from "@/components/office/people-panel";
 import { PlaybackPanel } from "@/components/office/playback-panel";
 import { RecordingsPanel } from "@/components/office/recordings-panel";
-import { WorkspaceShell } from "@/components/workspace/workspace-shell";
 import {
   WorkspaceSidebar,
   type WorkspaceSidebarGroup,
+  type WorkspaceSidebarProps,
 } from "@/components/workspace/workspace-sidebar";
-import {
-  WorkspaceTabBar,
-  type WorkspaceTab,
-} from "@/components/workspace/workspace-tab-bar";
+import { WorkspaceSidebarShell } from "@/components/workspace/workspace-sidebar-shell";
 import {
   api,
+  formatTimeShort,
   parseIsoToDateAndSec,
   UnauthorizedError,
   type BackfillJob,
@@ -50,8 +56,10 @@ import {
   type PlaybackJumpTarget,
   type RecordingItem,
   type SummaryItem,
+  type SystemHealth,
   type TranscriptItem,
 } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 type SectionId = "overview" | "people" | "playback" | "conversations" | "recordings" | "assistant";
 
@@ -135,50 +143,209 @@ function applyOccupancyEvent(prev: DashboardData, ev: OccupancyEvent): Dashboard
   };
 }
 
-const TABS: WorkspaceTab[] = [
-  {
-    id: "overview",
-    title: "实时人数与画面",
-    icon: <Camera className="size-3.5" />,
-    pinned: true,
-    closable: false,
+const SECTIONS: Record<SectionId, { label: string; description: string; icon: ReactNode }> = {
+  overview: {
+    label: "实时人数与画面",
+    description: "8 路摄像机定时抓图统计在场人数，查看检测框、今日趋势与各通道画面",
+    icon: <Camera />,
   },
-  {
-    id: "people",
-    title: "人员与出入",
-    icon: <UserCheck className="size-3.5" />,
-    pinned: true,
-    closable: false,
+  people: {
+    label: "人员与出入",
+    description: "D6 大门人脸与当日衣着 Re-ID 判定进出，核对在场名单与人员档案",
+    icon: <UserCheck />,
   },
-  {
-    id: "playback",
-    title: "视频回放",
-    icon: <History className="size-3.5" />,
-    pinned: true,
-    closable: false,
+  playback: {
+    label: "视频回放",
+    description: "直连 NVR 硬盘录像，按时间轴回看任意时刻并导出片段",
+    icon: <History />,
   },
-  {
-    id: "conversations",
-    title: "今日聊了什么",
-    icon: <MessageSquareText className="size-3.5" />,
-    pinned: true,
-    closable: false,
+  conversations: {
+    label: "今日聊了什么",
+    description: "AI 总结当日对话要点，逐句查看转写并试听原声",
+    icon: <MessageSquareText />,
   },
-  {
-    id: "recordings",
-    title: "录音库与回溯",
-    icon: <AudioLines className="size-3.5" />,
-    pinned: true,
-    closable: false,
+  recordings: {
+    label: "录音库与回溯",
+    description: "连续录音分段存档，回溯 NVR 历史音轨并重新识别",
+    icon: <AudioLines />,
   },
-  {
-    id: "assistant",
-    title: "AI 对话问答",
-    icon: <Bot className="size-3.5" />,
-    pinned: true,
-    closable: false,
+  assistant: {
+    label: "AI 对话问答",
+    description: "基于当日转写记录向本地大模型提问",
+    icon: <Bot />,
   },
-];
+};
+
+const THEME_STORAGE_KEY = "office-monitor-theme";
+
+function inferenceLabel(provider?: string): string {
+  if (provider === "cuda") return "GPU 推理";
+  if (provider === "mixed") return "GPU + CPU 推理";
+  if (provider === "cpu") return "CPU 推理";
+  return "推理设备检测中";
+}
+
+function StatusDot({ ok, className }: { ok: boolean; className?: string }) {
+  return (
+    <span
+      aria-hidden="true"
+      className={cn("size-2 shrink-0 rounded-full", ok ? "bg-success" : "bg-warning", className)}
+    />
+  );
+}
+
+interface SidebarFooterProps {
+  system?: SystemHealth;
+  sseOnline: boolean;
+  username: string;
+  isDark: boolean;
+  onToggleTheme: () => void;
+  onLogout: () => void;
+}
+
+/** Rendered inside the sidebar tree so it can read the rail's collapsed state. */
+function SidebarFooter({ system, sseOnline, username, isDark, onToggleTheme, onLogout }: SidebarFooterProps) {
+  const { open, isMobile } = useAnimatedSidebar();
+  const compact = !open && !isMobile;
+  const [statusOpen, setStatusOpen] = useState(false);
+  const [accountOpen, setAccountOpen] = useState(false);
+
+  const services = [
+    {
+      key: "nvr",
+      label: "海康 NVR",
+      ok: Boolean(system?.nvr.reachable),
+      detail: system?.nvr.reachable ? system.nvr.model || "在线" : system?.nvr.error || "离线",
+    },
+    {
+      key: "asr",
+      label: "FunASR 语音识别",
+      ok: Boolean(system?.asr?.reachable),
+      detail: system?.asr?.reachable ? system.asr.model || "在线" : system?.asr?.error || "离线",
+    },
+    {
+      key: "llm",
+      label: "vLLM 大模型",
+      ok: Boolean(system?.llm.reachable),
+      detail: system?.llm.reachable ? system.llm.model || "在线" : system?.llm.error || "离线",
+    },
+    {
+      key: "sse",
+      label: "实时推送",
+      ok: sseOnline,
+      detail: sseOnline ? "已连接" : "重连中",
+    },
+  ];
+  const failing = system ? services.filter((s) => !s.ok).length : 0;
+  const statusText = !system ? "正在检查服务…" : failing ? `${failing} 项服务异常` : "服务全部在线";
+  const initial = (username || "管").slice(0, 1).toUpperCase();
+
+  const rowClass =
+    "flex h-9 w-full items-center gap-2 overflow-hidden rounded-lg px-2 text-left text-xs outline-none transition-colors hover:bg-foreground/5 focus-visible:ring-2 focus-visible:ring-ring";
+
+  return (
+    <div className="flex w-full flex-col gap-1">
+      <MorphPopover open={statusOpen} onOpenChange={setStatusOpen} className="w-full">
+        <MorphPopoverTrigger>
+          <button type="button" aria-label={`系统状态：${statusText}`} className={rowClass}>
+            <span className="grid size-5 shrink-0 place-items-center">
+              <StatusDot ok={Boolean(system) && failing === 0} />
+            </span>
+            {!compact && (
+              <>
+                <span className="min-w-0 flex-1 truncate text-muted-foreground">{statusText}</span>
+                <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
+              </>
+            )}
+          </button>
+        </MorphPopoverTrigger>
+        <MorphPopoverContent side="top" align="start" sideOffset={10} className="w-72 p-1.5">
+          <p className="px-2.5 pb-1 pt-2 text-[11px] font-medium text-muted-foreground">系统状态</p>
+          <ul className="flex flex-col">
+            {services.map((s) => (
+              <li key={s.key} className="flex items-center gap-2.5 rounded-lg px-2.5 py-2">
+                <StatusDot ok={s.ok} />
+                <span className="shrink-0 text-xs font-medium">{s.label}</span>
+                <span className="ml-auto min-w-0 truncate text-[11px] text-muted-foreground" title={s.detail}>
+                  {s.detail}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <div className="my-1 h-px bg-border" />
+          <p className="px-2.5 py-2 text-[11px] text-muted-foreground">
+            {inferenceLabel(system?.inference_provider)}
+            {system?.ffmpeg_nvdec ? " · NVDEC 硬解" : ""}
+            {system?.ffmpeg_nvenc ? " · NVENC 硬编" : ""}
+          </p>
+        </MorphPopoverContent>
+      </MorphPopover>
+
+      <MorphPopover open={accountOpen} onOpenChange={setAccountOpen} className="w-full">
+        <MorphPopoverTrigger>
+          <button type="button" aria-label="账户菜单" className={rowClass}>
+            <span className="grid size-6 shrink-0 place-items-center rounded-full bg-primary text-[11px] font-semibold text-primary-foreground">
+              {initial}
+            </span>
+            {!compact && (
+              <>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate text-xs font-medium text-foreground">{username || "管理员"}</span>
+                </span>
+                <ChevronsUpDown className="size-3.5 shrink-0 text-muted-foreground" />
+              </>
+            )}
+          </button>
+        </MorphPopoverTrigger>
+        <MorphPopoverContent side="top" align="start" sideOffset={10} role="menu" className="w-52 p-1.5">
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onToggleTheme();
+              setAccountOpen(false);
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs outline-none transition-colors hover:bg-muted/60 focus-visible:bg-muted/60"
+          >
+            {isDark ? <Sun className="size-3.5 text-muted-foreground" /> : <Moon className="size-3.5 text-muted-foreground" />}
+            {isDark ? "切换到浅色主题" : "切换到深色主题"}
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              setAccountOpen(false);
+              onLogout();
+            }}
+            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-xs text-destructive outline-none transition-colors hover:bg-muted/60 focus-visible:bg-muted/60"
+          >
+            <LogOut className="size-3.5" />
+            退出登录
+          </button>
+        </MorphPopoverContent>
+      </MorphPopover>
+    </div>
+  );
+}
+
+function OfficeSidebar(props: Omit<WorkspaceSidebarProps, "footer"> & SidebarFooterProps) {
+  const { system, sseOnline, username, isDark, onToggleTheme, onLogout, ...sidebar } = props;
+  return (
+    <WorkspaceSidebar
+      {...sidebar}
+      footer={
+        <SidebarFooter
+          system={system}
+          sseOnline={sseOnline}
+          username={username}
+          isDark={isDark}
+          onToggleTheme={onToggleTheme}
+          onLogout={onLogout}
+        />
+      }
+    />
+  );
+}
 
 export default function App() {
   const [authState, setAuthState] = useState<"checking" | "unauth" | "authed">("checking");
@@ -187,7 +354,8 @@ export default function App() {
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [sseOnline, setSseOnline] = useState(false);
   const [refreshBtnState, setRefreshBtnState] = useState<ButtonState>("idle");
-  const [isDark, setIsDark] = useState(true);
+  const [isDark, setIsDark] = useState(() => document.documentElement.classList.contains("dark"));
+  const [username, setUsername] = useState("");
   const [playbackJump, setPlaybackJump] = useState<PlaybackJumpTarget | null>(null);
   const [peopleRefreshSignal, setPeopleRefreshSignal] = useState(0);
 
@@ -254,6 +422,7 @@ export default function App() {
       .me()
       .then(async (res) => {
         if (res.authenticated) {
+          setUsername(res.username ?? "");
           setAuthState("authed");
           await fetchDashboard("");
         } else {
@@ -400,6 +569,11 @@ export default function App() {
     const nextDark = !isDark;
     setIsDark(nextDark);
     document.documentElement.classList.toggle("dark", nextDark);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, nextDark ? "dark" : "light");
+    } catch {
+      // storage unavailable (private mode): theme still applies for this session
+    }
   };
 
   const handleLogout = async () => {
@@ -445,169 +619,168 @@ export default function App() {
       <LoginScreen
         onSuccess={async () => {
           setAuthState("authed");
+          api.me().then((res) => setUsername(res.username ?? "")).catch(() => {});
           await fetchDashboard("");
         }}
       />
     );
   }
 
+  const section = SECTIONS[activeSection];
+  const navItem = (id: SectionId, badge?: ReactNode) => ({
+    id,
+    label: SECTIONS[id].label,
+    icon: SECTIONS[id].icon,
+    badge,
+  });
   const sidebarGroups: WorkspaceSidebarGroup[] = [
     {
-      id: "office",
-      title: "智慧办公",
+      id: "monitor",
+      title: "实时监控",
       items: [
-        {
-          id: "overview",
-          label: "实时人数与画面",
-          icon: <Camera />,
-          badge: dashboard ? `${dashboard.current_total}人` : undefined,
-        },
-        {
-          id: "people",
-          label: "人员与出入",
-          icon: <UserCheck />,
-          badge: dashboard?.real_in_office_count !== undefined ? `${dashboard.real_in_office_count}在岗` : undefined,
-        },
-        {
-          id: "playback",
-          label: "视频回放",
-          icon: <History />,
-        },
-        {
-          id: "conversations",
-          label: "今日聊了什么",
-          icon: <MessageSquareText />,
-          badge: dashboard ? dashboard.transcript_count : undefined,
-        },
-        {
-          id: "recordings",
-          label: "录音库与回溯",
-          icon: <AudioLines />,
-          badge: dashboard ? dashboard.recording_count : undefined,
-        },
-        {
-          id: "assistant",
-          label: "AI 对话问答",
-          icon: <Bot />,
-        },
+        navItem("overview", dashboard ? `${dashboard.current_total}人` : undefined),
+        navItem(
+          "people",
+          dashboard?.real_in_office_count !== undefined ? `${dashboard.real_in_office_count}在岗` : undefined,
+        ),
+        navItem("playback"),
+      ],
+    },
+    {
+      id: "audio",
+      title: "对话与录音",
+      items: [
+        navItem("conversations", dashboard ? dashboard.transcript_count : undefined),
+        navItem("recordings", dashboard ? dashboard.recording_count : undefined),
+        navItem("assistant"),
       ],
     },
   ];
 
+  const viewingToday = !dashboard || dashboard.date === dashboard.today;
+  const changeDate = (nextDate: string) => {
+    setSelectedDate(nextDate);
+    fetchDashboard(nextDate).catch((err) =>
+      notify(err instanceof Error ? err.message : "加载失败", "error"),
+    );
+  };
+  const showRefresh = activeSection === "overview" || activeSection === "people";
+
   const headerNode = (
-    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2.5">
-      <div className="flex flex-wrap items-center gap-2">
-        <AnimatedBadge
-          status={dashboard?.system.nvr.reachable ? "success" : "danger"}
-          size="sm"
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-b border-border px-4 py-3 md:px-6">
+      <div className="flex min-w-0 items-center gap-3">
+        <span
+          aria-hidden="true"
+          className="hidden size-9 shrink-0 place-items-center rounded-xl bg-muted text-muted-foreground sm:grid [&_svg]:size-[18px]"
         >
-          {dashboard?.system.nvr.reachable
-            ? `NVR 在线 (${dashboard.system.nvr.model || "Hikvision"})`
-            : "NVR 离线"}
-        </AnimatedBadge>
-        <AnimatedBadge
-          status={dashboard?.system.asr?.reachable ? "success" : "danger"}
-          size="sm"
-        >
-          {dashboard?.system.asr?.reachable
-            ? `FunASR-Nano 在线`
-            : "FunASR 离线"}
-        </AnimatedBadge>
-        <AnimatedBadge
-          status={dashboard?.system.llm.reachable ? "success" : "danger"}
-          size="sm"
-        >
-          {dashboard?.system.llm.reachable
-            ? `vLLM (${dashboard.system.llm.model})`
-            : "vLLM 离线"}
-        </AnimatedBadge>
-        <AnimatedBadge status={sseOnline ? "info" : "warning"} size="sm">
-          {sseOnline ? "实时推送" : "重连中"}
-        </AnimatedBadge>
+          {section.icon}
+        </span>
+        <div className="min-w-0">
+          <h1 className="flex items-center gap-2 text-base font-semibold tracking-tight">
+            <span className="truncate">{section.label}</span>
+            {!viewingToday && (
+              <AnimatedBadge status="warning" size="sm">
+                历史日期
+              </AnimatedBadge>
+            )}
+          </h1>
+          <p className="truncate text-xs text-muted-foreground" title={section.description}>
+            {section.description}
+          </p>
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
+        {!viewingToday && dashboard && (
+          <Button type="button" variant="ghost" size="sm" onClick={() => changeDate(dashboard.today)}>
+            <Undo2 className="size-3.5" />
+            回到今天
+          </Button>
+        )}
         <Input
           aria-label="查看日期"
           type="date"
           value={selectedDate || dashboard?.date || ""}
-          onChange={(nextDate) => {
-            setSelectedDate(nextDate);
-            fetchDashboard(nextDate).catch((err) =>
-              notify(err instanceof Error ? err.message : "加载失败", "error"),
-            );
-          }}
+          onChange={changeDate}
           className="w-44"
-          classNames={{ field: "h-8 rounded-full px-3 text-xs" }}
+          classNames={{ field: "h-8 rounded-full px-3 text-xs tabular-nums" }}
         />
-
-        <StatefulButton
-          size="sm"
-          state={refreshBtnState}
-          loadingText="统计中..."
-          successText="已更新"
-          errorText="失败"
-          icon={<RefreshCw className="size-3.5" />}
-          onClick={handleRefreshOccupancy}
-        >
-          立即统计人数
-        </StatefulButton>
-
+        {showRefresh && (
+          <StatefulButton
+            size="sm"
+            state={refreshBtnState}
+            loadingText="统计中..."
+            successText="已更新"
+            errorText="失败"
+            icon={<RefreshCw className="size-3.5" />}
+            onClick={handleRefreshOccupancy}
+          >
+            立即统计人数
+          </StatefulButton>
+        )}
         <Button
           type="button"
           variant="ghost"
           size="icon"
-          aria-label="切换明暗主题"
+          aria-label={isDark ? "切换到浅色主题" : "切换到深色主题"}
           onClick={handleToggleTheme}
+          className="hidden sm:inline-flex"
         >
           {isDark ? <Sun className="size-4" /> : <Moon className="size-4" />}
-        </Button>
-
-        <Button type="button" variant="ghost" size="sm" onClick={handleLogout}>
-          <LogOut className="size-3.5" />
-          退出
         </Button>
       </div>
     </div>
   );
 
+  const footerNode = (
+    <div className="flex h-8 items-center justify-between gap-3 border-t border-border px-4 text-[11px] text-muted-foreground md:px-6">
+      <span className="min-w-0 truncate tabular-nums">
+        最后采样 {formatTimeShort(dashboard?.last_poll_at)} · {inferenceLabel(dashboard?.system.inference_provider)}
+        {dashboard ? ` · 已计入 ${dashboard.counted_channels} 路通道` : ""}
+      </span>
+      <span className="flex shrink-0 items-center gap-1.5">
+        <StatusDot ok={sseOnline} />
+        {sseOnline ? "实时推送已连接" : "实时推送重连中"}
+      </span>
+    </div>
+  );
+
   return (
-    <div className="h-screen w-screen overflow-hidden bg-bg text-fg">
-      <WorkspaceShell
+    <div className="h-dvh w-screen overflow-hidden bg-bg text-fg">
+      <WorkspaceSidebarShell
         defaultOpen
         sidebar={
-          <WorkspaceSidebar
+          <OfficeSidebar
             title="智慧办公室 AI"
-            logo={<Activity className="size-5 text-primary" />}
+            logo={
+              <span className="grid size-7 place-items-center rounded-lg bg-primary text-primary-foreground">
+                <Activity className="size-4" />
+              </span>
+            }
             groups={sidebarGroups}
             activeId={activeSection}
             onSelect={(id) => selectSection(id as SectionId)}
-            footer={
-              <div className="px-2 py-1 text-[11px] text-muted-foreground">
-                纯 CPU 视觉 · FunASR-Nano · vLLM
-              </div>
-            }
+            system={dashboard?.system}
+            sseOnline={sseOnline}
+            username={username}
+            isDark={isDark}
+            onToggleTheme={handleToggleTheme}
+            onLogout={handleLogout}
           />
         }
         mobileHeader={
-          <div className="flex w-full items-center justify-between px-2">
-            <div className="flex items-center gap-2">
-              <AnimatedSidebarTrigger />
-              <span className="text-sm font-semibold">智慧办公室 AI 中枢</span>
-            </div>
+          <>
+            <AnimatedSidebarTrigger aria-label="打开导航" className="size-8">
+              <Menu className="size-4" />
+            </AnimatedSidebarTrigger>
+            <span className="min-w-0 flex-1 truncate text-sm font-semibold">智慧办公室 AI</span>
             <AnimatedBadge status={sseOnline ? "success" : "warning"} size="sm">
               {dashboard ? `${dashboard.current_total} 人` : "..."}
             </AnimatedBadge>
-          </div>
-        }
-        tabBar={
-          <WorkspaceTabBar
-            tabs={TABS}
-            activeTabId={activeSection}
-            onSelect={(id) => selectSection(id as SectionId)}
-          />
+          </>
         }
         header={headerNode}
+        footer={footerNode}
       >
         {!dashboard ? (
           <div className="flex h-full items-center justify-center">
@@ -665,7 +838,7 @@ export default function App() {
             transcriptCount={dashboard.transcript_count}
           />
         )}
-      </WorkspaceShell>
+      </WorkspaceSidebarShell>
 
       <AnimatedToastStack toasts={toasts} onDismiss={dismissToast} position="bottom-right" />
     </div>

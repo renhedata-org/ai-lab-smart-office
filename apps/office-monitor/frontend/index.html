@@ -1,6 +1,13 @@
 <!doctype html>
 <html lang="zh-CN" class="dark">
   <head>
+    <script>
+      try {
+        if (localStorage.getItem("office-monitor-theme") === "light") {
+          document.documentElement.classList.remove("dark");
+        }
+      } catch {}
+    </script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>智慧办公室 AI 管理中枢</title>

@@ -1,12 +1,21 @@
-import { Eraser, Search, Sparkles, Trash2, Video, Volume2 } from "lucide-react";
-import { useMemo, useState } from "react";
+import {
+  CircleCheck,
+  Eraser,
+  ListTodo,
+  MessageSquareText,
+  Search,
+  Sparkles,
+  Trash2,
+  Video,
+  Volume2,
+} from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
 import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shimmer";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button/base";
 import { StatefulButton, type ButtonState } from "@/components/motion/button/stateful";
 import {
   Card,
-  CardAction,
   CardContent,
   CardDescription,
   CardHeader,
@@ -24,6 +33,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { AudioClipPlayer } from "@/components/office/audio-clip-player";
 import {
   api,
+  channelLabel,
   formatTimeShort,
   type ChannelItem,
   type SummaryItem,
@@ -100,6 +110,61 @@ function groupTranscriptSessions(items: TranscriptItem[]): TranscriptSession[] {
   return sessions.reverse();
 }
 
+const VISIBLE_PERSONS = 3;
+
+/** First few speaker badges; the rest fold into a "+N" toggle. */
+function PersonBadges({ persons }: { persons: Array<{ person_id: number; name: string }> }) {
+  const [expanded, setExpanded] = useState(false);
+  if (persons.length === 0) return null;
+  const overflow = persons.length > VISIBLE_PERSONS;
+  const visible = expanded || !overflow ? persons : persons.slice(0, VISIBLE_PERSONS);
+  const hiddenNames = persons.slice(VISIBLE_PERSONS).map((pp) => pp.name).join("、");
+
+  return (
+    <>
+      {visible.map((pp) => (
+        <AnimatedBadge key={pp.person_id} status="warning" size="sm" showIcon={false} title={pp.name}>
+          {pp.name}
+        </AnimatedBadge>
+      ))}
+      {overflow && (
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          aria-expanded={expanded}
+          title={expanded ? "收起人物" : hiddenNames}
+          aria-label={expanded ? "收起人物" : `展开其余 ${persons.length - VISIBLE_PERSONS} 位人物`}
+          onClick={() => setExpanded((v) => !v)}
+          className="h-6 px-2 text-[11px] tabular-nums"
+        >
+          {expanded ? "收起" : `+${persons.length - VISIBLE_PERSONS}`}
+        </Button>
+      )}
+    </>
+  );
+}
+
+function EmptyState({
+  icon,
+  children,
+  action,
+}: {
+  icon: ReactNode;
+  children: ReactNode;
+  action?: ReactNode;
+}) {
+  return (
+    <div className="flex flex-col items-center justify-center gap-3 rounded-xl bg-muted/50 px-6 py-10 text-center">
+      <span className="grid size-10 place-items-center rounded-full bg-background text-muted-foreground [&_svg]:size-5">
+        {icon}
+      </span>
+      <p className="max-w-sm text-sm leading-relaxed text-muted-foreground">{children}</p>
+      {action}
+    </div>
+  );
+}
+
 export function ConversationsPanel({
   date,
   channels,
@@ -160,6 +225,12 @@ export function ConversationsPanel({
     }
   };
 
+  const clearFilters = () => {
+    setFilterChannel("all");
+    setKeyword("");
+    setFilteredItems(null);
+  };
+
   const handleCleanupNoise = async () => {
     setCleaning(true);
     try {
@@ -203,29 +274,58 @@ export function ConversationsPanel({
   const actionItems = summary?.topics?.action_items ?? [];
   const overview = summary?.topics?.overview ?? "";
 
+  const jumpButton = (channelId: number, isoTime: string) =>
+    onJumpToVideo ? (
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        onClick={() => onJumpToVideo(channelId, isoTime)}
+        className="h-7 px-2 text-xs text-primary hover:bg-primary/10 hover:text-primary"
+      >
+        <Video className="size-3.5" />
+        回看监控
+      </Button>
+    ) : null;
+
+  const deleteButton = (item: TranscriptItem) => (
+    <Button
+      type="button"
+      variant="ghost"
+      size="icon"
+      onClick={() => handleDeleteTranscript(item)}
+      title="删除此条转写"
+      aria-label="删除此条转写"
+      className="size-7 rounded-full hover:bg-destructive/10 hover:text-destructive"
+    >
+      <Trash2 className="size-3.5" />
+    </Button>
+  );
+
   return (
-    <div className="grid grid-cols-1 gap-6 p-4 md:p-6 xl:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
+    <div className="grid grid-cols-1 items-start gap-5 p-4 md:p-6 xl:grid-cols-[minmax(0,1fr)_minmax(0,1.1fr)]">
       {/* Left: AI Summary */}
       <Card className="min-w-0">
         <CardHeader>
-          <div>
-            <CardTitle>AI 今日总结：今天聊了些什么</CardTitle>
-            <CardDescription>
-              {summary
-                ? `生成于 ${formatTimeShort(summary.created_at)} · 基于 ${summary.transcript_count} 条转写 · 模型 ${summary.model_name}`
-                : "点击「重新生成总结」基于 FunASR-Nano 转写生成结构化纪要"}
-            </CardDescription>
-          </div>
-          <CardAction className="flex flex-wrap items-center gap-2">
-            <Select value={scopeChannel} onValueChange={setScopeChannel}>
-              <SelectTrigger className="h-8 w-36 rounded-full text-xs">
-                <SelectValue placeholder="全部通道" />
+          <CardTitle as="h2">AI 今日总结</CardTitle>
+          <CardDescription>
+            {summary
+              ? `生成于 ${formatTimeShort(summary.created_at)} · 基于 ${summary.transcript_count} 条转写 · 模型 ${summary.model_name}`
+              : "基于 FunASR-Nano 转写，由本地 vLLM 提炼今天聊了些什么"}
+          </CardDescription>
+        </CardHeader>
+
+        <CardContent className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <Select value={scopeChannel} onValueChange={setScopeChannel} className="min-w-0 flex-1 sm:max-w-56">
+              <SelectTrigger className="h-9 text-xs">
+                <SelectValue placeholder="全部开启通道" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">全部开启通道</SelectItem>
                 {channels.map((ch) => (
                   <SelectItem key={ch.channel_id} value={String(ch.channel_id)}>
-                    D{ch.channel_id} · {ch.name}
+                    {channelLabel(ch.channel_id, ch.name)}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -238,47 +338,46 @@ export function ConversationsPanel({
               errorText="失败"
               icon={<Sparkles className="size-3.5" />}
               onClick={handleGenerateSummary}
+              className="h-9 shrink-0"
             >
               重新生成总结
             </StatefulButton>
-          </CardAction>
-        </CardHeader>
+          </div>
 
-        <CardContent className="space-y-4">
           {summaryBtnState === "loading" && (
-            <div className="rounded-xl border border-border bg-muted/40 p-4">
+            <div className="rounded-xl bg-muted/50 px-4 py-3 text-sm">
               <ThinkingShimmer>正在调用本地 vLLM 提炼今日对话重点...</ThinkingShimmer>
             </div>
           )}
 
           {!summary ? (
-            <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
-              暂无今日总结，可先到「录音库与回溯」提取今日录像语音，或直接点击右上角重新生成。
-            </div>
+            <EmptyState icon={<Sparkles />}>
+              暂无今日总结。可先到「录音库与回溯」提取今日录像语音，再点击「重新生成总结」。
+            </EmptyState>
           ) : !overview && topics.length === 0 ? (
-            <div className="rounded-xl border border-border bg-muted/30 p-4 text-sm whitespace-pre-wrap leading-relaxed">
+            <div className="rounded-xl bg-muted/50 p-4 text-sm leading-relaxed whitespace-pre-wrap">
               {summary.summary_markdown}
             </div>
           ) : (
-            <div className="space-y-4">
+            <div className="space-y-3">
               {overview && (
-                <div className="rounded-xl border border-border bg-muted/35 p-4 text-sm leading-relaxed">
+                <p className="rounded-xl bg-muted/50 p-4 text-sm leading-relaxed text-foreground">
                   {overview}
-                </div>
+                </p>
               )}
 
               {topics.map((topic, idx) => (
-                <div
+                <section
                   key={idx}
-                  className="space-y-1.5 rounded-r-xl border-l-2 border-primary bg-primary/5 p-3.5"
+                  className="space-y-2 rounded-r-xl border-l-2 border-primary bg-primary/5 p-3.5"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-semibold text-foreground">
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <h3 className="min-w-0 text-sm font-semibold text-foreground">
                       {topic.title || `议题 ${idx + 1}`}
-                    </span>
+                    </h3>
                     <div className="flex flex-wrap gap-1.5">
                       {topic.time_range && (
-                        <AnimatedBadge status="info" size="sm" showIcon={false}>
+                        <AnimatedBadge status="info" size="sm" showIcon={false} className="tabular-nums">
                           {topic.time_range}
                         </AnimatedBadge>
                       )}
@@ -293,35 +392,41 @@ export function ConversationsPanel({
                     <p className="text-xs leading-relaxed text-muted-foreground">{topic.summary}</p>
                   )}
                   {(topic.key_points || []).length > 0 && (
-                    <ul className="list-disc space-y-1 pl-4 text-xs text-foreground/90">
+                    <ul className="list-disc space-y-1 pl-4 text-xs leading-relaxed text-foreground/90">
                       {(topic.key_points || []).map((kp, kIdx) => (
                         <li key={kIdx}>{kp}</li>
                       ))}
                     </ul>
                   )}
-                </div>
+                </section>
               ))}
 
               {decisions.length > 0 && (
-                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3.5">
-                  <h4 className="mb-2 text-xs font-semibold text-emerald-500">结论与共识</h4>
-                  <ul className="list-disc space-y-1 pl-4 text-xs">
+                <section className="space-y-2 rounded-xl bg-muted/50 p-3.5">
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <CircleCheck className="size-3.5 text-success" />
+                    结论与共识
+                  </h3>
+                  <ul className="list-disc space-y-1 pl-4 text-xs leading-relaxed">
                     {decisions.map((d, i) => (
                       <li key={i}>{d}</li>
                     ))}
                   </ul>
-                </div>
+                </section>
               )}
 
               {actionItems.length > 0 && (
-                <div className="rounded-xl border border-amber-500/25 bg-amber-500/5 p-3.5">
-                  <h4 className="mb-2 text-xs font-semibold text-amber-500">后续待办</h4>
-                  <ul className="list-disc space-y-1 pl-4 text-xs">
+                <section className="space-y-2 rounded-xl bg-muted/50 p-3.5">
+                  <h3 className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
+                    <ListTodo className="size-3.5 text-warning" />
+                    后续待办
+                  </h3>
+                  <ul className="list-disc space-y-1 pl-4 text-xs leading-relaxed">
                     {actionItems.map((a, i) => (
                       <li key={i}>{a}</li>
                     ))}
                   </ul>
-                </div>
+                </section>
               )}
             </div>
           )}
@@ -331,20 +436,25 @@ export function ConversationsPanel({
       {/* Right: Transcripts + Inline Audio Clip Playback */}
       <Card className="min-w-0">
         <CardHeader>
-          <div>
-            <CardTitle>对话原文与录音切片</CardTitle>
-            <CardDescription>
-              按通道自动聚合连续对话轮次并过滤远麦回声，点击单句可试听 WAV 原声
-            </CardDescription>
-          </div>
-          <CardAction className="flex flex-wrap items-center gap-2">
-            <Tabs value={viewMode} onValueChange={(v) => setViewMode(v as "sessions" | "raw")} variant="segment">
+          <CardTitle as="h2">对话原文与录音切片</CardTitle>
+          <CardDescription>
+            按通道自动聚合连续对话轮次并过滤远麦回声，点击单句时长可试听 WAV 原声
+          </CardDescription>
+        </CardHeader>
+
+        <CardContent className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Tabs
+              value={viewMode}
+              onValueChange={(v) => setViewMode(v as "sessions" | "raw")}
+              variant="segment"
+            >
               <TabsList>
                 <TabsTrigger value="sessions" className="text-xs">
-                  按会话聚合 ({sessions.length})
+                  按会话聚合 <span className="tabular-nums">({sessions.length})</span>
                 </TabsTrigger>
                 <TabsTrigger value="raw" className="text-xs">
-                  原始逐条 ({displayedTranscripts.length})
+                  原始逐条 <span className="tabular-nums">({displayedTranscripts.length})</span>
                 </TabsTrigger>
               </TabsList>
             </Tabs>
@@ -354,171 +464,163 @@ export function ConversationsPanel({
               size="sm"
               disabled={cleaning}
               onClick={handleCleanupNoise}
-              className="h-8 rounded-lg text-xs"
             >
               <Eraser className="size-3.5" />
               {cleaning ? "清理中..." : "清理噪声/重复"}
             </Button>
-          </CardAction>
-        </CardHeader>
-        <CardContent className="space-y-4">
-          <div className="flex flex-wrap items-center gap-2">
+          </div>
+
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
             <Select
               value={filterChannel}
               onValueChange={(v) => {
                 setFilterChannel(v);
                 handleSearch(v, keyword);
               }}
+              className="w-full sm:w-44 sm:shrink-0"
             >
-              <SelectTrigger className="h-9 w-36 rounded-lg text-xs">
+              <SelectTrigger className="h-9 text-xs">
                 <SelectValue placeholder="全部通道" />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="all">全部通道</SelectItem>
                 {channels.map((ch) => (
                   <SelectItem key={ch.channel_id} value={String(ch.channel_id)}>
-                    D{ch.channel_id} · {ch.name}
+                    {channelLabel(ch.channel_id, ch.name)}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
 
-            <Input
-              aria-label="搜索对话关键词"
-              placeholder="搜索对话关键词..."
-              value={keyword}
-              onChange={(val) => {
-                setKeyword(val);
-                if (!val.trim()) handleSearch(filterChannel, "");
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  handleSearch();
-                }
-              }}
-              className="min-w-[160px] flex-1"
-              classNames={{ field: "h-9 rounded-lg text-xs" }}
-            />
-
-            <Button
-              type="button"
-              variant="secondary"
-              size="sm"
-              onClick={() => handleSearch()}
-              className="h-9 rounded-lg"
-            >
-              <Search className="size-3.5" />
-              筛选
-            </Button>
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <Input
+                aria-label="搜索对话关键词"
+                placeholder="搜索对话关键词..."
+                value={keyword}
+                leftIcon={<Search />}
+                onChange={(val) => {
+                  setKeyword(val);
+                  if (!val.trim()) handleSearch(filterChannel, "");
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.preventDefault();
+                    handleSearch();
+                  }
+                }}
+                className="min-w-0 flex-1"
+                classNames={{ field: "h-9", input: "text-sm" }}
+              />
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => handleSearch()}
+                className="h-9 shrink-0"
+              >
+                筛选
+              </Button>
+            </div>
           </div>
 
-          <div className="max-h-[640px] space-y-3 overflow-y-auto pr-1">
+          <div className="max-h-[640px] space-y-2.5 overflow-y-auto pr-1">
             {displayedTranscripts.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
-                暂无匹配的语音转写记录。
-              </div>
+              <EmptyState
+                icon={<MessageSquareText />}
+                action={
+                  filteredItems ? (
+                    <Button type="button" variant="secondary" size="sm" onClick={clearFilters}>
+                      清除筛选条件
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {filteredItems
+                  ? "没有符合当前通道或关键词的转写记录。"
+                  : "今天还没有语音转写记录，开启通道拾音或回溯录像后会出现在这里。"}
+              </EmptyState>
             ) : viewMode === "sessions" ? (
               sessions.map((sess) => (
-                <div
-                  key={sess.key}
-                  className="space-y-2.5 rounded-xl border border-border bg-muted/25 p-3.5"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex flex-wrap items-center gap-1.5">
+                <article key={sess.key} className="space-y-3 rounded-xl bg-muted/50 p-3.5">
+                  <header className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <AnimatedBadge status="info" size="sm" showIcon={false}>
-                        D{sess.channel_id} · {sess.channel_name}
+                        {channelLabel(sess.channel_id, sess.channel_name)}
                       </AnimatedBadge>
-                      <AnimatedBadge status="neutral" size="sm" showIcon={false}>
+                      <AnimatedBadge status="neutral" size="sm" showIcon={false} className="tabular-nums">
                         {sess.turns.length} 句
                       </AnimatedBadge>
-                      {sess.persons.map((pp) => (
-                        <AnimatedBadge key={pp.person_id} status="warning" size="sm" showIcon={false}>
-                          {pp.name}
-                        </AnimatedBadge>
-                      ))}
+                      <PersonBadges persons={sess.persons} />
                     </div>
-                    <div className="flex items-center gap-2 text-muted-foreground">
-                      <span>
+                    <div className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                      <span className="tabular-nums">
                         {formatTimeShort(sess.start_time)}–{formatTimeShort(sess.end_time)}
                       </span>
-                      {onJumpToVideo && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => onJumpToVideo(sess.channel_id, sess.start_time)}
-                          className="h-6 rounded-md px-1.5 text-[11px] text-primary hover:bg-primary/10"
-                        >
-                          <Video className="size-3" />
-                          回看监控
-                        </Button>
-                      )}
+                      {jumpButton(sess.channel_id, sess.start_time)}
                     </div>
-                  </div>
+                  </header>
 
-                  <div className="space-y-2 border-l-2 border-primary/40 pl-3">
-                    {sess.turns.map((turn) => (
-                      <div key={turn.id} className="space-y-1.5">
-                        <div className="flex items-start justify-between gap-2">
-                          <p className="min-w-0 flex-1 text-sm leading-relaxed text-foreground">
-                            <span className="mr-2 font-mono text-[11px] text-muted-foreground">
-                              {formatTimeShort(turn.start_time)}
-                            </span>
+                  <ol className="space-y-1 border-l-2 border-primary/30 pl-3">
+                    {sess.turns.map((turn) => {
+                      const hasClip = Boolean(turn.has_audio && turn.audio_url);
+                      const audioOpen = expandedAudioId === turn.id && hasClip;
+                      return (
+                        <li
+                          key={turn.id}
+                          className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-x-3 gap-y-2"
+                        >
+                          <time
+                            dateTime={turn.start_time}
+                            className="pt-0.5 font-mono text-[11px] leading-6 tabular-nums text-muted-foreground"
+                          >
+                            {formatTimeShort(turn.start_time)}
+                          </time>
+                          <p className="py-0.5 text-sm leading-6 break-words text-foreground">
                             {turn.text}
                           </p>
-                          <div className="flex shrink-0 items-center gap-1">
-                            {turn.has_audio && turn.audio_url && (
+                          <div className="flex items-center gap-0.5">
+                            {hasClip && (
                               <Button
                                 type="button"
-                                variant="ghost"
+                                variant={audioOpen ? "secondary" : "ghost"}
                                 size="sm"
+                                aria-expanded={audioOpen}
                                 onClick={() =>
                                   setExpandedAudioId((prev) => (prev === turn.id ? null : turn.id))
                                 }
                                 title="试听或下载原声切片"
-                                className="h-6 rounded-md px-1.5 text-[11px] text-muted-foreground hover:text-foreground"
+                                aria-label={`试听原声 ${Number(turn.duration_sec || 0).toFixed(0)} 秒`}
+                                className="h-7 px-2 text-xs tabular-nums"
                               >
-                                <Volume2 className="size-3" />
+                                <Volume2 className="size-3.5" />
                                 {Number(turn.duration_sec || 0).toFixed(0)}s
                               </Button>
                             )}
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="sm"
-                              onClick={() => handleDeleteTranscript(turn)}
-                              title="删除此条转写"
-                              className="h-6 w-6 rounded-md p-0 text-muted-foreground hover:text-destructive"
-                            >
-                              <Trash2 className="size-3" />
-                            </Button>
+                            {deleteButton(turn)}
                           </div>
-                        </div>
-                        {expandedAudioId === turn.id && turn.has_audio && turn.audio_url && (
-                          <AudioClipPlayer
-                            src={turn.audio_url}
-                            downloadHref={`${turn.audio_url}?download=1`}
-                            label="原声"
-                            durationHint={turn.duration_sec}
-                            compact
-                          />
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                </div>
+                          {audioOpen && turn.audio_url && (
+                            <AudioClipPlayer
+                              src={turn.audio_url}
+                              downloadHref={`${turn.audio_url}?download=1`}
+                              label="原声"
+                              durationHint={turn.duration_sec}
+                              compact
+                              className="col-span-3 pb-1 sm:col-span-2 sm:col-start-2"
+                            />
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </article>
               ))
             ) : (
               displayedTranscripts.map((item) => (
-                <div
-                  key={item.id}
-                  className="space-y-2 rounded-xl border border-border bg-muted/25 p-3"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                    <div className="flex items-center gap-2">
+                <article key={item.id} className="space-y-2.5 rounded-xl bg-muted/50 p-3.5">
+                  <header className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                       <AnimatedBadge status="info" size="sm" showIcon={false}>
-                        D{item.channel_id} · {item.channel_name}
+                        {channelLabel(item.channel_id, item.channel_name)}
                       </AnimatedBadge>
                       <AnimatedBadge
                         status={item.source === "live" ? "success" : "neutral"}
@@ -531,42 +633,18 @@ export function ConversationsPanel({
                             ? "录音重识别"
                             : "实时拾音"}
                       </AnimatedBadge>
-                      {(item.present_persons || []).map((pp) => (
-                        <AnimatedBadge key={pp.person_id} status="warning" size="sm" showIcon={false}>
-                          {pp.name}
-                        </AnimatedBadge>
-                      ))}
+                      <PersonBadges persons={item.present_persons || []} />
                     </div>
-                    <div className="flex items-center gap-1.5 text-muted-foreground">
-                      <span>
+                    <div className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                      <span className="tabular-nums">
                         {formatTimeShort(item.start_time)} · {Number(item.duration_sec || 0).toFixed(1)}s
                       </span>
-                      {onJumpToVideo && (
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => onJumpToVideo(item.channel_id, item.start_time)}
-                          className="h-6 rounded-md px-1.5 text-[11px] text-primary hover:bg-primary/10"
-                        >
-                          <Video className="size-3" />
-                          回看监控
-                        </Button>
-                      )}
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => handleDeleteTranscript(item)}
-                        title="删除此条转写"
-                        className="h-6 w-6 rounded-md p-0 text-muted-foreground hover:text-destructive"
-                      >
-                        <Trash2 className="size-3" />
-                      </Button>
+                      {jumpButton(item.channel_id, item.start_time)}
+                      {deleteButton(item)}
                     </div>
-                  </div>
+                  </header>
 
-                  <p className="text-sm leading-relaxed text-foreground">{item.text}</p>
+                  <p className="text-sm leading-relaxed break-words text-foreground">{item.text}</p>
 
                   {item.has_audio && item.audio_url && (
                     <AudioClipPlayer
@@ -577,7 +655,7 @@ export function ConversationsPanel({
                       compact
                     />
                   )}
-                </div>
+                </article>
               ))
             )}
           </div>

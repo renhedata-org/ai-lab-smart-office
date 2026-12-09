@@ -29,8 +29,7 @@ export const DetectionBoxesOverlay = memo(function DetectionBoxesOverlay({
           y={Math.round(b.y1 * 1000)}
           width={Math.max(6, Math.round((b.x2 - b.x1) * 1000))}
           height={Math.max(6, Math.round((b.y2 - b.y1) * 1000))}
-          fill="rgba(148, 163, 184, 0.08)"
-          stroke="#94a3b8"
+          className="fill-muted-foreground/10 stroke-muted-foreground"
           strokeWidth={3}
           strokeDasharray="14 10"
           rx={6}
@@ -46,18 +45,9 @@ export const DetectionBoxesOverlay = memo(function DetectionBoxesOverlay({
         const pillW = Math.max(56, Math.min(260, label.length * 14 + 18));
         return (
           <g key={idx}>
-            <rect
-              x={x}
-              y={y}
-              width={w}
-              height={h}
-              fill="rgba(16, 185, 129, 0.14)"
-              stroke="#10b981"
-              strokeWidth={4}
-              rx={6}
-            />
-            <rect x={x} y={Math.max(0, y - 26)} width={pillW} height={24} fill="#10b981" rx={4} />
-            <text x={x + 7} y={Math.max(17, y - 8)} fill="#051b11" fontSize={16} fontWeight={700}>
+            <rect x={x} y={y} width={w} height={h} className="fill-success/15 stroke-success" strokeWidth={4} rx={6} />
+            <rect x={x} y={Math.max(0, y - 26)} width={pillW} height={24} className="fill-success" rx={4} />
+            <text x={x + 7} y={Math.max(17, y - 8)} className="fill-foreground dark:fill-background" fontSize={16} fontWeight={700}>
               {label}
             </text>
           </g>

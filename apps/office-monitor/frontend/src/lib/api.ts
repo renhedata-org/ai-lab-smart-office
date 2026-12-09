@@ -160,6 +160,10 @@ export interface SystemHealth {
   asr_loaded: boolean;
   face_loaded?: boolean;
   reid_loaded?: boolean;
+  /** "cuda" | "cpu" | "mixed" */
+  inference_provider?: string;
+  ffmpeg_nvdec?: boolean;
+  ffmpeg_nvenc?: boolean;
 }
 
 export interface PersonItem {
@@ -332,6 +336,14 @@ async function requestJson<T>(url: string, init: RequestInit = {}): Promise<T> {
     throw new Error(detail);
   }
   return resp.json() as Promise<T>;
+}
+
+/** "D3" when the channel still has its default name ("通道 D3" / empty), else "D3 · 前台". */
+export function channelLabel(channelId: number, name?: string | null): string {
+  const code = `D${channelId}`;
+  const trimmed = name?.trim() ?? "";
+  if (!trimmed || trimmed === code || trimmed === `通道 ${code}` || trimmed === `通道${code}`) return code;
+  return `${code} · ${trimmed}`;
 }
 
 export function formatTimeShort(iso?: string): string {

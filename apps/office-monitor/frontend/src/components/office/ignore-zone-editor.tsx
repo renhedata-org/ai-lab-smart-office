@@ -1,11 +1,11 @@
-import { Check, Pencil, RotateCcw, Save, Trash2, Undo2, X } from "lucide-react";
+import { Check, ImageOff, Pencil, RotateCcw, Save, Trash2, Undo2, X } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button/base";
 import { StatefulButton, type ButtonState } from "@/components/motion/button/stateful";
 import { InlineSlider } from "@/components/motion/range-slider-inline";
 import { Switch } from "@/components/motion/switch";
-import { api, type ChannelItem, type DetectionBox, type IgnoreZone } from "@/lib/api";
+import { api, channelLabel, type ChannelItem, type DetectionBox, type IgnoreZone } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const MIN_CONF_LO = 0.15;
@@ -220,7 +220,7 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
       setDraft([]);
       setEditing(false);
       setSaveState("success");
-      onToast(`D${channel.channel_id} 计数设置已保存`, "success");
+      onToast(`${channelLabel(channel.channel_id, channel.name)} 计数设置已保存`, "success");
     } catch (err) {
       setSaveState("error");
       onToast(err instanceof Error ? err.message : "保存计数设置失败", "error");
@@ -233,11 +233,12 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
   const H = contentBox?.height ?? 0;
   const toPoints = (poly: Point[]) => poly.map(([x, y]) => `${x * W},${y * H}`).join(" ");
   const sliderValue = clampConf(minConf ?? channel.effective_min_conf ?? 0.25);
+  const label = channelLabel(channel.channel_id, channel.name);
 
   return (
-    <div className="space-y-3">
+    <div className="flex flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
           <AnimatedBadge status="success" size="sm" showIcon={false}>
             计入 {preview.counted.length}
           </AnimatedBadge>
@@ -250,15 +251,15 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
         </div>
         <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2.5 w-3.5 rounded-xs border-2 border-emerald-500" />
+            <span className="inline-block h-2.5 w-3.5 rounded-xs border-2 border-success" />
             计入
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2.5 w-3.5 rounded-xs border-2 border-dashed border-slate-400" />
+            <span className="inline-block h-2.5 w-3.5 rounded-xs border-2 border-dashed border-muted-foreground" />
             已屏蔽
           </span>
           <span className="inline-flex items-center gap-1">
-            <span className="inline-block h-2.5 w-3.5 rounded-xs border border-rose-500 bg-rose-500/30" />
+            <span className="inline-block h-2.5 w-3.5 rounded-xs border border-destructive bg-destructive/30" />
             屏蔽区域
           </span>
         </div>
@@ -267,13 +268,13 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
       <div
         ref={containerRef}
         className={cn(
-          "relative aspect-video w-full overflow-hidden rounded-xl border border-border bg-black",
+          "relative aspect-video w-full overflow-hidden rounded-xl bg-muted",
           editing && "ring-2 ring-primary",
         )}
       >
         <img
           src={snapshotSrc}
-          alt={`D${channel.channel_id} 检测画面`}
+          alt={`${label} 检测画面`}
           decoding="async"
           draggable={false}
           onLoad={(e) => {
@@ -284,7 +285,8 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
           className="absolute inset-0 h-full w-full select-none object-contain"
         />
         {imgError && (
-          <div className="absolute inset-0 flex items-center justify-center text-xs text-white/80">
+          <div className="absolute inset-0 flex flex-col items-center justify-center gap-1.5 text-xs text-muted-foreground">
+            <ImageOff className="size-6" />
             画面加载失败，请稍后重试
           </div>
         )}
@@ -294,7 +296,7 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
             aria-label={
               editing
                 ? "屏蔽区域编辑画布：点击添加顶点，点击第一个顶点或按 Enter 闭合，Backspace 撤销，Esc 取消当前区域"
-                : `D${channel.channel_id} 检测框与屏蔽区域`
+                : `${label} 检测框与屏蔽区域`
             }
             tabIndex={editing ? 0 : -1}
             width={W}
@@ -316,8 +318,7 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
                 <g key={idx}>
                   <polygon
                     points={toPoints(zone)}
-                    fill={hl ? "rgba(244, 63, 94, 0.38)" : "rgba(244, 63, 94, 0.2)"}
-                    stroke="#f43f5e"
+                    className={cn("stroke-destructive", hl ? "fill-destructive/40" : "fill-destructive/20")}
                     strokeWidth={hl ? 3 : 2}
                     strokeLinejoin="round"
                   />
@@ -326,11 +327,10 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
                     y={cy}
                     textAnchor="middle"
                     dominantBaseline="central"
-                    fill="#fff"
+                    className="fill-destructive-foreground stroke-destructive"
                     fontSize={14}
                     fontWeight={700}
                     paintOrder="stroke"
-                    stroke="rgba(0,0,0,0.6)"
                     strokeWidth={3}
                   >
                     {idx + 1}
@@ -346,8 +346,7 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
                 y={b.y1 * H}
                 width={Math.max(2, (b.x2 - b.x1) * W)}
                 height={Math.max(2, (b.y2 - b.y1) * H)}
-                fill="rgba(148, 163, 184, 0.1)"
-                stroke="#94a3b8"
+                className="fill-muted-foreground/10 stroke-muted-foreground"
                 strokeWidth={1.5}
                 strokeDasharray="6 4"
                 rx={3}
@@ -360,19 +359,17 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
                   y={b.y1 * H}
                   width={Math.max(2, (b.x2 - b.x1) * W)}
                   height={Math.max(2, (b.y2 - b.y1) * H)}
-                  fill="rgba(16, 185, 129, 0.12)"
-                  stroke="#10b981"
+                  className="fill-success/15 stroke-success"
                   strokeWidth={2}
                   rx={3}
                 />
                 <text
                   x={b.x1 * W + 3}
                   y={Math.max(11, b.y1 * H - 4)}
-                  fill="#10b981"
+                  className="fill-success stroke-foreground dark:stroke-background"
                   fontSize={11}
                   fontWeight={700}
                   paintOrder="stroke"
-                  stroke="rgba(0,0,0,0.7)"
                   strokeWidth={3}
                 >
                   {Math.round((b.conf || 0) * 100)}%
@@ -384,8 +381,7 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
               <>
                 <polyline
                   points={toPoints(draft)}
-                  fill={draft.length >= 3 ? "rgba(245, 158, 11, 0.15)" : "none"}
-                  stroke="#f59e0b"
+                  className={cn("stroke-warning", draft.length >= 3 ? "fill-warning/15" : "fill-none")}
                   strokeWidth={2}
                   strokeDasharray="6 4"
                   strokeLinejoin="round"
@@ -396,8 +392,7 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
                     cx={x * W}
                     cy={y * H}
                     r={idx === 0 && draft.length >= 3 ? 8 : 4.5}
-                    fill={idx === 0 ? "#fbbf24" : "#f59e0b"}
-                    stroke={idx === 0 && draft.length >= 3 ? "#fff" : "none"}
+                    className={cn("fill-warning", idx === 0 && draft.length >= 3 ? "stroke-background" : "stroke-none")}
                     strokeWidth={2}
                   />
                 ))}
@@ -474,7 +469,7 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
               key={idx}
               onMouseEnter={() => setHighlightZone(idx)}
               onMouseLeave={() => setHighlightZone(null)}
-              className="flex items-center gap-1 rounded-lg border border-border bg-muted/25 py-0.5 pr-0.5 pl-2 text-[11px]"
+              className="flex items-center gap-1 rounded-lg bg-muted py-0.5 pr-0.5 pl-2 text-[11px] tabular-nums"
             >
               <span>
                 区域 {idx + 1} · {zone.length} 点
@@ -499,7 +494,7 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
         </ul>
       )}
 
-      <div className="space-y-2 rounded-xl border border-border bg-muted/20 p-3">
+      <div className="space-y-2 rounded-xl bg-muted p-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-medium">最低置信度</span>
           <span className="text-muted-foreground">
@@ -517,6 +512,7 @@ export function IgnoreZoneEditor({ channel, onSaved, onToast }: IgnoreZoneEditor
           onValueChange={(v) => setMinConf(clampConf(v))}
           format={(v) => v.toFixed(2)}
           showTicks={false}
+          className="bg-background"
           aria-label="最低置信度"
         />
         <label className="flex items-center gap-2 text-xs text-muted-foreground">

@@ -1,4 +1,4 @@
-import { History, MessageSquareText, Play } from "lucide-react";
+import { MessageSquareText, Play, VideoOff } from "lucide-react";
 import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { AnimatedBadge } from "@/components/motion/animated-badge";
 import { Button } from "@/components/motion/button/base";
@@ -10,8 +10,10 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/motion/card";
+import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { ChannelVideoStudio } from "@/components/office/channel-video-studio";
 import {
+  channelLabel,
   formatSecOfDay,
   type ChannelItem,
   type NvrRecordingsResponse,
@@ -64,30 +66,39 @@ const MarkerRow = memo(function MarkerRow({
   active: boolean;
   onReplay: (startSec: number) => void;
 }) {
+  const time = formatSecOfDay(startSec);
   return (
-    <div
+    <li
+      aria-current={active || undefined}
       className={cn(
-        "space-y-1.5 rounded-xl border p-3 text-xs transition-colors [contain-intrinsic-size:auto_84px] [content-visibility:auto]",
-        active ? "border-primary bg-primary/10" : "border-border bg-muted/25",
+        "flex items-start gap-2.5 rounded-lg px-2.5 py-2 transition-colors [contain-intrinsic-size:auto_56px] [content-visibility:auto]",
+        active ? "bg-primary/10" : "hover:bg-muted",
       )}
     >
-      <div className="flex items-center justify-between gap-2">
-        <AnimatedBadge status={active ? "success" : "info"} size="sm" showIcon={false}>
-          {formatSecOfDay(startSec)} · {durationSec.toFixed(1)}s
-        </AnimatedBadge>
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          onClick={() => onReplay(startSec)}
-          className="h-7 rounded-lg px-2 text-[11px]"
-        >
-          <Play className="size-3" />
-          从此处回看
-        </Button>
-      </div>
-      <p className="leading-relaxed text-foreground">{text}</p>
-    </div>
+      <AnimatedBadge
+        status={active ? "success" : "neutral"}
+        size="sm"
+        showIcon={false}
+        title={`时长 ${durationSec.toFixed(1)}s`}
+        className="shrink-0 font-mono tabular-nums"
+      >
+        {time}
+      </AnimatedBadge>
+      <p className="line-clamp-2 min-w-0 flex-1 pt-0.5 text-xs leading-5 text-foreground" title={text}>
+        {text}
+      </p>
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        aria-label={`从 ${time} 前 5 秒回看`}
+        onClick={() => onReplay(startSec)}
+        className="h-6 shrink-0 gap-1 rounded-md px-2 text-[11px]"
+      >
+        <Play className="size-3" />
+        回看
+      </Button>
+    </li>
   );
 });
 
@@ -158,49 +169,53 @@ export function PlaybackPanel({
 
   if (!activeChannel) {
     return (
-      <div className="p-6 text-sm text-muted-foreground">暂无可用通道</div>
+      <div className="flex flex-col gap-5 p-4 md:p-6">
+        <div className="flex flex-col items-center justify-center gap-2 rounded-2xl bg-muted px-6 py-16 text-center text-sm text-muted-foreground">
+          <VideoOff className="size-6" />
+          <span>暂无可用通道，NVR 通道同步完成后即可在此回放录像</span>
+        </div>
+      </div>
     );
   }
 
-  return (
-    <div className="space-y-4 p-4 md:p-6">
-      {/* Channel Selector Strip */}
-      <div className="flex flex-wrap items-center gap-2">
-        {channels.map((ch) => {
-          const active = ch.channel_id === activeChannel.channel_id;
-          return (
-            <Button
-              key={ch.channel_id}
-              type="button"
-              variant={active ? "primary" : "secondary"}
-              size="sm"
-              onClick={() => {
-                setSelectedChannelId(ch.channel_id);
-                setLocalJump(null);
-              }}
-              className="h-8 rounded-full px-3 text-xs"
-            >
-              D{ch.channel_id} · {ch.name}
-            </Button>
-          );
-        })}
-      </div>
+  const activeLabel = channelLabel(activeChannel.channel_id, activeChannel.name);
 
-      {/* Main Studio + Speech Events List */}
-      <div className="grid grid-cols-1 gap-6 xl:grid-cols-[1.45fr_0.85fr]">
-        <Card>
+  return (
+    <div className="flex flex-col gap-5 p-4 md:p-6">
+      <Tabs
+        value={String(activeChannel.channel_id)}
+        onValueChange={(v) => {
+          setSelectedChannelId(Number(v));
+          setLocalJump(null);
+        }}
+        variant="pill"
+      >
+        <TabsList aria-label="选择回放通道" wrapperClassName="w-fit">
+          {channels.map((ch) => {
+            const chLabel = channelLabel(ch.channel_id, ch.name);
+            return (
+              <TabsTrigger
+                key={ch.channel_id}
+                value={String(ch.channel_id)}
+                title={chLabel}
+                className="h-7 max-w-[12rem] px-3 py-0 text-xs"
+              >
+                <span className="truncate">{chLabel}</span>
+              </TabsTrigger>
+            );
+          })}
+        </TabsList>
+      </Tabs>
+
+      <div className="grid grid-cols-1 gap-5 xl:grid-cols-[minmax(0,1.6fr)_minmax(18rem,1fr)]">
+        <Card size="compact" className="min-w-0">
           <CardHeader>
-            <div>
-              <CardTitle>
-                通道 D{activeChannel.channel_id} · {activeChannel.name} 历史监控回放
-              </CardTitle>
-              <CardDescription>
-                直连海康 NVR 硬盘 7×24h 录像（无需额外存储），支持任意时间轴跳转与 30s MP4 片段导出
-              </CardDescription>
-            </div>
-            <CardAction>
-              <History className="size-4 text-primary" />
-            </CardAction>
+            <CardTitle as="h2" className="truncate" title={`${activeLabel} 历史回放`}>
+              {activeLabel} 历史回放
+            </CardTitle>
+            <CardDescription className="text-xs">
+              直连海康 NVR 7×24h 录像，支持任意时间轴跳转与 30s MP4 片段导出
+            </CardDescription>
           </CardHeader>
           <CardContent>
             <ChannelVideoStudio
@@ -214,26 +229,26 @@ export function PlaybackPanel({
           </CardContent>
         </Card>
 
-        <Card>
+        {/* On xl the list is sized by the player card's row and scrolls on its own. */}
+        <Card size="compact" className="min-w-0">
           <CardHeader>
-            <div>
-              <CardTitle>该通道对话定位点</CardTitle>
-              <CardDescription>
-                点击任意一句话即可直接跳转到该对话前 5 秒的监控画面
-              </CardDescription>
-            </div>
+            <CardTitle as="h2">该通道对话定位点</CardTitle>
+            <CardDescription className="text-xs">点击「回看」跳转到该句前 5 秒的监控画面</CardDescription>
             <CardAction>
-              <MessageSquareText className="size-4 text-amber-500" />
+              <AnimatedBadge status={markers.length > 0 ? "info" : "neutral"} size="sm" showIcon={false} className="tabular-nums">
+                {markers.length} 条
+              </AnimatedBadge>
             </CardAction>
           </CardHeader>
-          <CardContent>
-            <div className="max-h-[620px] space-y-2.5 overflow-y-auto pr-1">
-              {markers.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-border p-8 text-center text-xs text-muted-foreground">
-                  所选日期在通道 D{activeChannel.channel_id} 暂无语音转写记录；可直接拖动左侧绿色录像时间轴任意回看画面。
-                </div>
-              ) : (
-                markers.map((m, idx) => (
+          <CardContent className="max-h-[28rem] overflow-y-auto overscroll-contain px-2 xl:h-0 xl:max-h-none xl:min-h-0 xl:flex-1">
+            {markers.length === 0 ? (
+              <div className="flex h-full min-h-40 flex-col items-center justify-center gap-2 rounded-xl bg-muted px-4 py-8 text-center text-xs text-muted-foreground">
+                <MessageSquareText className="size-5" />
+                <span>所选日期该通道暂无语音转写，可拖动左侧录像时间轴任意回看画面</span>
+              </div>
+            ) : (
+              <ul aria-label={`${activeLabel} 对话定位点`} className="flex flex-col gap-0.5">
+                {markers.map((m, idx) => (
                   <MarkerRow
                     key={m.id}
                     startSec={m.start_sec}
@@ -242,9 +257,9 @@ export function PlaybackPanel({
                     active={idx === activeMarkerIdx}
                     onReplay={handleReplay}
                   />
-                ))
-              )}
-            </div>
+                ))}
+              </ul>
+            )}
           </CardContent>
         </Card>
       </div>

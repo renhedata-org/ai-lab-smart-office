@@ -1,4 +1,4 @@
-import { RefreshCw, Volume2 } from "lucide-react";
+import { RefreshCw, VideoOff, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/motion/button/base";
 import { Loader } from "@/components/motion/loader";
@@ -364,7 +364,9 @@ export function Fmp4VideoPlayer({
       />
 
       {status === "connecting" && (
-        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/45 text-xs text-white/90">
+        <div
+          className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background/55 text-xs text-foreground backdrop-blur-[1px]"
+        >
           <Loader variant="spinner" size={24} />
           <span>{mode === "live" ? "正在接入实时流..." : "正在加载历史录像..."}</span>
         </div>
@@ -384,7 +386,7 @@ export function Fmp4VideoPlayer({
               }
               setAutoplayMutedHint(false);
             }}
-            className="h-7 rounded-full bg-black/80 px-2.5 text-xs text-white hover:bg-black"
+            className="h-7 rounded-full px-2.5 shadow-sm"
           >
             <Volume2 className="size-3.5" />
             开启声音
@@ -393,8 +395,13 @@ export function Fmp4VideoPlayer({
       )}
 
       {status === "error" && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/70 px-3 text-center text-xs text-white">
-          <span>{errorMsg || "视频加载失败"}</span>
+        <div
+          className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-background/85 px-3 text-center text-xs text-foreground backdrop-blur-sm"
+        >
+          <VideoOff className="size-5 text-destructive" />
+          <span className="line-clamp-2 max-w-xs" title={errorMsg || "视频加载失败"}>
+            {errorMsg || "视频加载失败"}
+          </span>
           <Button
             type="button"
             variant="secondary"
@@ -403,7 +410,7 @@ export function Fmp4VideoPlayer({
               e.stopPropagation();
               setRetrySeq((n) => n + 1);
             }}
-            className="h-7 rounded-full px-3 text-xs"
+            className="h-7 rounded-full px-3"
           >
             <RefreshCw className="size-3" />
             重新连接

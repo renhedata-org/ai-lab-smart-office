@@ -1,5 +1,5 @@
 "use client";
-// asharca.github.io/ui/components/blocks/workspace-shell
+// asharca.github.io/ui/components/blocks/workspace-sidebar
 
 import { motion, useReducedMotion } from "motion/react";
 import { PanelLeft, X } from "lucide-react";
@@ -68,7 +68,7 @@ function WorkspaceNavigationItem({ item, activeId, onSelect, compact }: {
           <AnimatedSidebarMenuSubButton href={child.href} icon={child.icon}
             disabled={item.disabled || child.disabled} isActive={activeId === child.id}
             onSelect={() => onSelect?.(child.id)}
-            className={cn("min-h-9 [&_svg]:size-3.5", activeId === child.id && "bg-[var(--workspace-surface,var(--background))] font-medium hover:bg-[var(--workspace-surface,var(--background))]")}
+            className={cn("min-h-9 [&_svg]:size-3.5", !child.icon && "[&>span[aria-hidden=true]:first-child]:hidden", activeId === child.id && "bg-[var(--workspace-surface,var(--background))] font-medium hover:bg-[var(--workspace-surface,var(--background))]")}
           >
             <span className="flex min-w-0 items-center gap-2"><span className="truncate">{child.label}</span>{child.badge != null && <span className="ml-auto shrink-0 rounded bg-muted px-1 text-[10px] text-muted-foreground">{child.badge}</span>}</span>
           </AnimatedSidebarMenuSubButton>
@@ -167,7 +167,7 @@ export function WorkspaceSidebar({ groups, activeId, onSelect, title = "工作�
         )}
       </motion.div>
     </AnimatedSidebarHeader>
-    <AnimatedSidebarContent className="gap-6 px-3.5 py-3 [scrollbar-width:none]">
+    <AnimatedSidebarContent className="gap-1 px-3.5 py-3 [scrollbar-width:none]">
       {groups.map((group) => <AnimatedSidebarGroup key={group.id} role="group" aria-label={group.title} className="px-0 py-0">
         <AnimatedSidebarMenu className="gap-1">
           {group.items.map((item) => <WorkspaceNavigationItem key={item.id} item={item} activeId={activeId} onSelect={onSelect} compact={compact} />)}

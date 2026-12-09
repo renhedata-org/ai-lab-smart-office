@@ -8,6 +8,7 @@ import {
   Play,
   Radio,
   RefreshCw,
+  SkipForward,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -17,6 +18,7 @@ import { Button, ButtonLink } from "@/components/motion/button/base";
 import { Input } from "@/components/motion/input";
 import { InlineSlider } from "@/components/motion/range-slider-inline";
 import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
+import { TextShimmer } from "@/components/motion/text-shimmer";
 import { DetectionBoxesOverlay } from "@/components/office/detection-overlay";
 import {
   Fmp4VideoPlayer,
@@ -25,6 +27,7 @@ import {
 import {
   api,
   buildLocalIso,
+  channelLabel,
   formatBytes,
   formatSecOfDay,
   parseHhmmssToSec,
@@ -33,6 +36,7 @@ import {
   type NvrSegmentItem,
   type TranscriptMarkerItem,
 } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 const CHUNK_DURATION_SEC = 600;
 const HOUR_TICKS = [0, 4, 8, 12, 16, 20, 24];
@@ -67,7 +71,7 @@ const TimelineMarks = memo(function TimelineMarks({
             key={i}
             title={`录像 ${formatSecOfDay(seg.start_sec)} - ${formatSecOfDay(seg.end_sec)} (${formatBytes(seg.size_bytes)})`}
             style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
-            className="absolute inset-y-1.5 rounded-xs bg-emerald-500/45 transition-colors hover:bg-emerald-500/65"
+            className="absolute inset-y-1.5 rounded-xs bg-success/50 transition-colors hover:bg-success/70"
           />
         );
       })}
@@ -79,7 +83,7 @@ const TimelineMarks = memo(function TimelineMarks({
             left: `${(nowSec / 86400) * 100}%`,
             width: `${((86400 - nowSec) / 86400) * 100}%`,
           }}
-          className="pointer-events-none absolute inset-y-0 bg-muted/40"
+          className="pointer-events-none absolute inset-y-0 bg-muted-foreground/10"
         />
       )}
 
@@ -95,7 +99,7 @@ const TimelineMarks = memo(function TimelineMarks({
             onSeekMarker(m.start_sec);
           }}
           style={{ left: `${(m.start_sec / 86400) * 100}%` }}
-          className="absolute top-1 z-10 h-3 w-1.5 -translate-x-1/2 rounded-full bg-amber-400 shadow transition-transform hover:scale-150"
+          className="absolute top-1 z-10 h-3 w-1.5 -translate-x-1/2 rounded-full bg-warning shadow-sm transition-transform hover:scale-150"
         />
       ))}
     </>
@@ -307,6 +311,14 @@ export function ChannelVideoStudio({
     commitSeek(Math.round(ratio * 86400));
   };
 
+  const handleTimelineKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const delta =
+      e.key === "ArrowLeft" ? -30 : e.key === "ArrowRight" ? 30 : e.key === "PageDown" ? -300 : e.key === "PageUp" ? 300 : 0;
+    if (!delta) return;
+    e.preventDefault();
+    commitSeek(currentWallSec + delta);
+  };
+
   const handleToggleFullscreen = () => {
     const el = playerBoxRef.current;
     if (!el) return;
@@ -336,11 +348,27 @@ export function ChannelVideoStudio({
   const markers = recData?.transcript_markers ?? NO_MARKERS;
   const timelineNowSec = recData?.is_today ? recData.now_sec : null;
 
+  const label = channelLabel(channel.channel_id, channel.name);
+  const statusText =
+    mode === "live"
+      ? playerStatus === "playing"
+        ? "实时直播中"
+        : playerStatus === "connecting"
+          ? "接入中"
+          : "连接异常"
+      : playbackPaused
+        ? "已暂停"
+        : playerStatus === "playing"
+          ? `回放中 ${formatSecOfDay(currentWallSec)}`
+          : playerStatus === "connecting"
+            ? "定位录像中"
+            : "录像就绪";
+
   return (
-    <div className="space-y-3">
-      {/* Top Toolbar: Mode Tabs + Stream Options */}
+    <div className="flex flex-col gap-3">
+      {/* Mode + state on the left, stream options on the right */}
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           <Tabs
             value={mode}
             onValueChange={(v) => {
@@ -351,13 +379,11 @@ export function ChannelVideoStudio({
             }}
             variant="segment"
           >
-            <TabsList className="h-8">
-              <TabsTrigger value="live" className="text-xs">
-                <Radio className="size-3.5" />
+            <TabsList aria-label="视频模式" wrapperClassName="w-auto">
+              <TabsTrigger value="live" icon={<Radio className="size-3.5" />} className="h-7 gap-1.5 px-3 py-0 text-xs">
                 实时视频
               </TabsTrigger>
-              <TabsTrigger value="playback" className="text-xs">
-                <History className="size-3.5" />
+              <TabsTrigger value="playback" icon={<History className="size-3.5" />} className="h-7 gap-1.5 px-3 py-0 text-xs">
                 历史回溯
               </TabsTrigger>
             </TabsList>
@@ -372,66 +398,59 @@ export function ChannelVideoStudio({
                   : "loading"
             }
             size="sm"
+            className="tabular-nums"
             // Keyed on the state, not the text: the per-second clock updates in
             // place instead of replaying the roll animation every second.
             contentKey={mode === "live" ? `live-${playerStatus}` : playbackPaused ? "paused" : `pb-${playerStatus}`}
           >
-            {mode === "live"
-              ? playerStatus === "playing"
-                ? "实时直播中"
-                : playerStatus === "connecting"
-                  ? "接入中"
-                  : "连接异常"
-              : playbackPaused
-                ? "已暂停"
-                : playerStatus === "playing"
-                  ? `回放中 ${formatSecOfDay(currentWallSec)}`
-                  : playerStatus === "connecting"
-                    ? "定位录像中"
-                    : "录像就绪"}
+            {statusText}
           </AnimatedBadge>
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        <div role="group" aria-label="播放选项" className="flex items-center gap-1">
           <Button
             type="button"
-            variant={quality === "hd" ? "primary" : "secondary"}
+            variant="secondary"
             size="sm"
+            aria-pressed={quality === "hd"}
+            title={quality === "hd" ? "当前高清 720p+，点击切换为标清省流" : "当前标清省流，点击切换为高清 720p+"}
             onClick={() => setQuality((q) => (q === "hd" ? "sd" : "hd"))}
-            className="h-8 rounded-lg px-2.5 text-xs"
+            className="h-8 rounded-lg px-2.5"
           >
-            {quality === "hd" ? "高清 720p+" : "标清省流"}
+            <span className={cn("text-[10px] font-bold", quality === "hd" ? "text-primary" : "text-muted-foreground")}>
+              {quality === "hd" ? "HD" : "SD"}
+            </span>
+            {quality === "hd" ? "高清" : "标清"}
           </Button>
-
           <Button
             type="button"
-            variant={audioOn ? "secondary" : "ghost"}
+            variant="secondary"
             size="sm"
+            aria-pressed={audioOn}
+            title={audioOn ? "点击静音" : "点击开启声音"}
             onClick={() => setAudioOn((v) => !v)}
-            className="h-8 rounded-lg px-2.5 text-xs"
+            className="h-8 rounded-lg px-2.5"
           >
             {audioOn ? <Volume2 className="size-3.5" /> : <VolumeX className="size-3.5" />}
-            {audioOn ? "声音开" : "已静音"}
+            {audioOn ? "声音" : "静音"}
           </Button>
-
           <Button
             type="button"
-            variant="ghost"
-            size="sm"
+            variant="secondary"
+            size="icon"
+            aria-label="重连视频流"
+            title="重连视频流"
             onClick={() => setReloadKey((k) => k + 1)}
-            className="h-8 rounded-lg px-2.5 text-xs"
           >
             <RefreshCw className="size-3.5" />
-            重连
           </Button>
-
           <Button
             type="button"
-            variant="ghost"
+            variant="secondary"
             size="icon"
             aria-label="全屏播放"
+            title="全屏播放"
             onClick={handleToggleFullscreen}
-            className="size-8 rounded-lg"
           >
             <Maximize2 className="size-3.5" />
           </Button>
@@ -439,10 +458,7 @@ export function ChannelVideoStudio({
       </div>
 
       {/* Video Surface */}
-      <div
-        ref={playerBoxRef}
-        className="relative aspect-video w-full overflow-hidden rounded-xl border border-border bg-black"
-      >
+      <div ref={playerBoxRef} className="relative aspect-video w-full overflow-hidden rounded-xl bg-black">
         {(mode === "live" || hasExplicitSeek || recData !== null) && (
           <Fmp4VideoPlayer
             src={mode === "live" ? liveSrc : playbackSrc}
@@ -482,12 +498,15 @@ export function ChannelVideoStudio({
           />
         )}
 
-        <div className="pointer-events-none absolute top-2.5 left-2.5 flex items-center gap-1.5">
-          <span className="rounded-md bg-black/75 px-2 py-0.5 text-xs font-semibold text-white">
-            D{channel.channel_id} · {channel.name}
+        <div className="pointer-events-none absolute inset-x-2.5 top-2.5 flex flex-wrap items-center gap-1.5">
+          <span
+            className="max-w-full truncate rounded-md bg-background/85 px-2 py-0.5 text-xs font-semibold text-foreground shadow-sm backdrop-blur-sm"
+            title={label}
+          >
+            {label}
           </span>
           {mode === "playback" && (
-            <span className="rounded-md bg-primary/85 px-2 py-0.5 font-mono text-xs font-semibold text-primary-foreground">
+            <span className="rounded-md bg-primary px-2 py-0.5 font-mono text-xs font-semibold text-primary-foreground tabular-nums shadow-sm">
               {playbackDate} {formatSecOfDay(currentWallSec)}
             </span>
           )}
@@ -496,10 +515,9 @@ export function ChannelVideoStudio({
 
       {/* Historical Playback Controls & 24h Visual Timeline */}
       {mode === "playback" && (
-        <div className="space-y-3 rounded-xl border border-border bg-muted/25 p-3">
-          {/* Date + Jump + Transport */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col gap-3 rounded-xl bg-muted p-2 sm:p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <div role="group" aria-label="日期与时间定位" className="flex flex-wrap items-center gap-1 rounded-lg bg-background p-1">
               <Input
                 aria-label="回溯录像日期"
                 type="date"
@@ -509,72 +527,9 @@ export function ChannelVideoStudio({
                   setPlaybackDate(nextDate);
                   setHasExplicitSeek(false);
                 }}
-                className="w-40"
-                classNames={{ field: "h-8 rounded-lg px-2.5 text-xs" }}
+                className="w-44"
+                classNames={{ field: "h-8 rounded-md px-2 text-xs tabular-nums" }}
               />
-
-              <div className="flex items-center gap-1">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => commitSeek(currentWallSec - 300)}
-                  className="h-8 rounded-lg px-2 text-xs"
-                >
-                  -5分
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => commitSeek(currentWallSec - 30)}
-                  className="h-8 rounded-lg px-2 text-xs"
-                >
-                  <ChevronLeft className="size-3.5" />
-                  30s
-                </Button>
-                <Button
-                  type="button"
-                  variant="primary"
-                  size="sm"
-                  onClick={() => setPlaybackPaused((p) => !p)}
-                  className="h-8 rounded-lg px-3 text-xs"
-                >
-                  {playbackPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
-                  {playbackPaused ? "继续" : "暂停"}
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => commitSeek(currentWallSec + 30)}
-                  className="h-8 rounded-lg px-2 text-xs"
-                >
-                  30s
-                  <ChevronRight className="size-3.5" />
-                </Button>
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => commitSeek(currentWallSec + 300)}
-                  className="h-8 rounded-lg px-2 text-xs"
-                >
-                  +5分
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  onClick={handleJumpLatest}
-                  className="h-8 rounded-lg px-2.5 text-xs"
-                >
-                  最新录像
-                </Button>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
               <Input
                 aria-label="跳转到指定时刻"
                 placeholder="HH:MM:SS"
@@ -586,24 +541,96 @@ export function ChannelVideoStudio({
                     handleManualJump();
                   }
                 }}
-                className="w-28"
-                classNames={{ field: "h-8 rounded-lg px-2 font-mono text-xs" }}
+                className="w-32"
+                classNames={{ field: "h-8 rounded-md px-2 font-mono text-xs tabular-nums" }}
               />
               <Button
                 type="button"
                 variant="secondary"
                 size="sm"
                 onClick={handleManualJump}
-                className="h-8 rounded-lg px-2.5 text-xs"
+                title="跳转到输入的时刻"
+                className="h-8 rounded-md px-2.5"
               >
                 跳转
               </Button>
+            </div>
+
+            <div role="group" aria-label="步进与播放" className="flex flex-wrap items-center gap-1 rounded-lg bg-background p-1">
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label="后退 5 分钟"
+                onClick={() => commitSeek(currentWallSec - 300)}
+                className="h-8 rounded-md px-1.5 tabular-nums"
+              >
+                -5分
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label="后退 30 秒"
+                onClick={() => commitSeek(currentWallSec - 30)}
+                className="h-8 gap-0.5 rounded-md px-1.5 tabular-nums"
+              >
+                <ChevronLeft className="size-3.5" />
+                30s
+              </Button>
+              <Button
+                type="button"
+                variant="primary"
+                size="sm"
+                onClick={() => setPlaybackPaused((p) => !p)}
+                className="h-8 rounded-md px-2.5"
+              >
+                {playbackPaused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                {playbackPaused ? "继续" : "暂停"}
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label="前进 30 秒"
+                onClick={() => commitSeek(currentWallSec + 30)}
+                className="h-8 gap-0.5 rounded-md px-1.5 tabular-nums"
+              >
+                30s
+                <ChevronRight className="size-3.5" />
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label="前进 5 分钟"
+                onClick={() => commitSeek(currentWallSec + 300)}
+                className="h-8 rounded-md px-1.5 tabular-nums"
+              >
+                +5分
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                aria-label="跳到最新录像"
+                title="跳到最新录像"
+                onClick={handleJumpLatest}
+                className="h-8 min-w-8 rounded-md px-2"
+              >
+                <SkipForward className="size-3.5" />
+                <span className="hidden sm:inline">最新</span>
+              </Button>
+            </div>
+
+            <div role="group" aria-label="导出" className="ml-auto flex items-center rounded-lg bg-background p-1">
               <ButtonLink
                 href={clipDownloadUrl}
                 download
-                variant="secondary"
+                variant="ghost"
                 size="sm"
-                className="h-8 rounded-lg px-2.5 text-xs"
+                title="下载当前时刻起 30 秒 MP4 片段"
+                className="h-8 rounded-md px-2.5"
               >
                 <Download className="size-3.5" />
                 下载 30s 片段
@@ -612,20 +639,27 @@ export function ChannelVideoStudio({
           </div>
 
           {/* 24h NVR Recording Coverage + FunASR Speech Markers Bar */}
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
-              <span>
-                NVR 全天录像时间轴（{loadingRecs ? "正在索引 NVR 录像..." : `共 ${segments.length} 段录像`}
-                {markers.length > 0 ? ` · ${markers.length} 个对话节点` : ""}）
-              </span>
+          <div className="flex flex-col gap-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-muted-foreground">
+              {loadingRecs ? (
+                <TextShimmer>正在索引 NVR 录像…</TextShimmer>
+              ) : (
+                <span className="tabular-nums">
+                  全天录像 {segments.length} 段{markers.length > 0 ? ` · 对话 ${markers.length} 处` : ""}
+                </span>
+              )}
               <span className="flex items-center gap-3">
                 <span className="inline-flex items-center gap-1">
-                  <span className="inline-block size-2 rounded-xs bg-emerald-500/80" />
+                  <span className="inline-block h-2 w-3 rounded-xs bg-success/60" />
                   已有录像
                 </span>
                 <span className="inline-flex items-center gap-1">
-                  <span className="inline-block size-2 rounded-full bg-amber-400" />
+                  <span className="inline-block h-2.5 w-1.5 rounded-full bg-warning" />
                   对话节点
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <span className="inline-block h-2.5 w-0.5 bg-foreground" />
+                  当前位置
                 </span>
               </span>
             </div>
@@ -637,9 +671,19 @@ export function ChannelVideoStudio({
               aria-valuemin={0}
               aria-valuemax={86400}
               aria-valuenow={currentWallSec}
+              aria-valuetext={formatSecOfDay(currentWallSec)}
               onClick={handleTimelineClick}
-              className="relative h-9 w-full cursor-pointer overflow-hidden rounded-lg border border-border bg-black/55"
+              onKeyDown={handleTimelineKeyDown}
+              className="relative h-9 w-full cursor-pointer overflow-hidden rounded-lg bg-background outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
+              {HOUR_TICKS.slice(1, -1).map((h) => (
+                <span
+                  key={h}
+                  aria-hidden
+                  style={{ left: `${(h / 24) * 100}%` }}
+                  className="pointer-events-none absolute inset-y-0 w-px bg-border"
+                />
+              ))}
               <TimelineMarks
                 segments={segments}
                 markers={markers}
@@ -650,18 +694,28 @@ export function ChannelVideoStudio({
               {/* Playhead needle */}
               <div
                 style={{ left: `${(currentWallSec / 86400) * 100}%` }}
-                className="pointer-events-none absolute inset-y-0 z-20 w-0.5 -translate-x-1/2 bg-white shadow-[0_0_6px_rgba(255,255,255,0.9)]"
+                className="pointer-events-none absolute inset-y-0 z-20 w-0.5 -translate-x-1/2 bg-foreground"
               />
             </div>
 
-            <div className="flex justify-between px-0.5 font-mono text-[10px] text-muted-foreground">
-              {HOUR_TICKS.map((h) => (
-                <span key={h}>{String(h).padStart(2, "0")}:00</span>
+            {/* Labels sit on the same percentage stops as the bar's hour lines. */}
+            <div aria-hidden className="relative h-3.5 font-mono text-[10px] leading-none text-muted-foreground tabular-nums">
+              {HOUR_TICKS.map((h, i) => (
+                <span
+                  key={h}
+                  style={{ left: `${(h / 24) * 100}%` }}
+                  className={cn(
+                    "absolute top-0",
+                    i === 0 ? "" : i === HOUR_TICKS.length - 1 ? "-translate-x-full" : "-translate-x-1/2",
+                  )}
+                >
+                  {String(h).padStart(2, "0")}:00
+                </span>
               ))}
             </div>
           </div>
 
-          {/* Fine @asharca/ui InlineSlider scrubber */}
+          {/* Fine scrubber */}
           <InlineSlider
             label="精细拖动"
             min={0}
@@ -671,6 +725,7 @@ export function ChannelVideoStudio({
             onValueChange={handleSliderChange}
             format={(v) => formatSecOfDay(v)}
             showTicks={false}
+            className="bg-background"
           />
         </div>
       )}
