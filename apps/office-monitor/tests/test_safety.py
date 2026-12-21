@@ -70,6 +70,7 @@ from app.notifier import (  # noqa: E402
     verify_alert_image_token,
 )
 from app.safety import (  # noqa: E402
+    DeskDropWatcher,
     FireSmokeTemporalFilter,
     PersonFallTracker,
     point_in_polygon,
@@ -232,6 +233,62 @@ class TestPoseAndSafetyTrackers(unittest.TestCase):
         self.assertTrue(point_in_polygon(0.5, 0.5, sq))
         self.assertFalse(point_in_polygon(0.1, 0.5, sq))
 
+    def test_desk_drop_shadow_and_reflection_filter(self) -> None:
+        # Soft cast shadow / low-edge reflection -> rejected
+        self.assertTrue(DeskDropWatcher.is_shadow_or_reflection(luma_ratio=0.72, delta_chroma=4.5, edge_gain=18.0))
+        self.assertTrue(DeskDropWatcher.is_shadow_or_reflection(luma_ratio=0.80, delta_chroma=9.0, edge_gain=30.0))
+        # Solid textured / colored object -> kept
+        self.assertFalse(DeskDropWatcher.is_shadow_or_reflection(luma_ratio=0.65, delta_chroma=18.0, edge_gain=48.0))
+        self.assertFalse(DeskDropWatcher.is_shadow_or_reflection(luma_ratio=1.15, delta_chroma=6.0, edge_gain=42.0))
+
+    def test_desk_drop_kinematics_rejects_slow_fp_and_accepts_free_fall(self) -> None:
+        def _pts(dy: float, dt: float, dx: float = 0.01, edge: float = 55.0):
+            b0 = {"x1": 0.4, "y1": 0.4, "x2": 0.44, "y2": 0.44}
+            b1 = {"x1": 0.4 + dx * 0.5, "y1": 0.4 + dy * 0.5, "x2": 0.44 + dx * 0.5, "y2": 0.44 + dy * 0.5}
+            b2 = {"x1": 0.4 + dx, "y1": 0.4 + dy, "x2": 0.44 + dx, "y2": 0.44 + dy}
+            return [
+                (0.0, 0.42, 0.42, b0, 0.002, edge),
+                (dt * 0.5, 0.42 + dx * 0.5, 0.42 + dy * 0.5, b1, 0.002, edge),
+                (dt, 0.42 + dx, 0.42 + dy, b2, 0.002, edge),
+            ]
+
+        # Observed production false positives (slow walking/shadow drift 0.097-0.196/s, 0.60-1.59s)
+        for dy, dt, dx in (
+            (0.1041, 0.60, 0.0436),
+            (0.2304, 1.59, 0.1426),
+            (0.1447, 1.00, 0.0684),
+            (0.1169, 1.21, 0.0170),
+            (0.1111, 0.96, 0.0443),
+            (0.0649, 0.60, 0.0332),
+            (0.2362, 1.21, 0.0071),
+        ):
+            ok, _ = DeskDropWatcher.evaluate_drop_track(
+                points=_pts(dy, dt, dx, edge=55.0),
+                down_streak=2,
+                sensitivity=0.50,
+                near_person_corridor=False,
+            )
+            self.assertFalse(ok, f"Should reject slow FP dy={dy}, dt={dt}, dx={dx}")
+
+        # Corridor-adjacent low-edge motion -> rejected even if fast enough
+        ok_corr, _ = DeskDropWatcher.evaluate_drop_track(
+            points=_pts(0.18, 0.40, 0.01, edge=30.0),
+            down_streak=2,
+            sensitivity=0.50,
+            near_person_corridor=True,
+        )
+        self.assertFalse(ok_corr)
+
+        # Realistic free-fall drop -> accepted
+        ok_real, meta = DeskDropWatcher.evaluate_drop_track(
+            points=_pts(0.18, 0.40, 0.01, edge=55.0),
+            down_streak=2,
+            sensitivity=0.50,
+            near_person_corridor=False,
+        )
+        self.assertTrue(ok_real)
+        self.assertGreaterEqual(meta["velocity"], 0.44)
+
 
 class TestSafetyDatabase(unittest.TestCase):
     def setUp(self) -> None:
@@ -255,6 +312,21 @@ class TestSafetyDatabase(unittest.TestCase):
         self.assertEqual(saved["fire_conf"], 0.95)
         self.assertEqual(saved["cooldown_sec"], 5)
         self.assertEqual(saved["channels"], [2, 3])
+
+    def test_tightened_desk_polygons_exclude_observed_walkway_fps(self) -> None:
+        cfg = self.db.get_safety_config()
+        zones = cfg["channel_zones"]
+        checks = {
+            "3": [(0.406, 0.353), (0.540, 0.729), (0.484, 0.852)],
+            "6": [(0.587, 0.578)],
+            "7": [(0.792, 0.909), (0.479, 0.885)],
+        }
+        for ch, pts in checks.items():
+            desk_polys = [z["points"] for z in zones[ch]["watch_zones"] if z["kind"] == "desk"]
+            self.assertTrue(desk_polys)
+            for x, y in pts:
+                for poly in desk_polys:
+                    self.assertFalse(point_in_polygon(x, y, poly), f"D{ch} FP ({x}, {y}) should be outside desk ROI")
 
     def test_safety_alerts_crud_and_prune(self) -> None:
         old_dir = self.tmp / "recordings" / "2020-01-01"

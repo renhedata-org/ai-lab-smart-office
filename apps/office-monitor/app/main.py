@@ -353,6 +353,7 @@ async def lifespan(app: FastAPI):
         pose_detector,
         notifier,
         orchestrator.events,
+        people_detector=detector,
     )
     orchestrator.safety_worker = safety_worker
     video_hub = LiveStreamHub(nvr)

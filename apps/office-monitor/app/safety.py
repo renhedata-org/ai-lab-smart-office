@@ -343,7 +343,7 @@ class PersonFallTracker:
         for tid in list(unmatched_t):
             tr = self._tracks[tid]
             tr.misses += 1
-            if tr.misses >= 10 or (now_ts - tr.last_ts) > 5.0:
+            if (now_ts - tr.last_ts) > 4.0:
                 del self._tracks[tid]
 
         return emitted
@@ -486,7 +486,7 @@ class TrophyRackWatcher:
 
         gdiff = np.abs(norm_g - self._ref_gray)
         ediff = np.abs(edge - self._ref_edge)
-        changed = ((gdiff > diff_thresh) & (ediff > edge_thresh * 0.45)) | (ediff > edge_thresh)
+        changed = ((gdiff > diff_thresh) & (ediff > edge_thresh * 0.55)) | (ediff > edge_thresh * 1.15)
         changed_u8 = np.where((self._mask > 0) & changed, 255, 0).astype(np.uint8)
         kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
         changed_u8 = cv2.morphologyEx(changed_u8, cv2.MORPH_OPEN, kernel)
@@ -507,7 +507,7 @@ class TrophyRackWatcher:
                     "y2": round((y + bh) / h, 4),
                 }
 
-        calm_since_person = (now_ts - self._last_person_ts) >= 2.5
+        calm_since_person = (now_ts - self._last_person_ts) >= 3.0
         if biggest_box is not None and calm_since_person:
             if self._change_since_ts is None:
                 self._change_since_ts = now_ts
@@ -554,8 +554,10 @@ class TrophyRackWatcher:
 @dataclass
 class _DropTrack:
     track_id: int
-    points: deque[tuple[float, float, float, dict[str, float]]] = field(default_factory=lambda: deque(maxlen=15))
-    # (ts, cx, cy, bbox)
+    points: deque[tuple[float, float, float, dict[str, float], float, float]] = field(
+        default_factory=lambda: deque(maxlen=15)
+    )
+    # (ts, cx, cy, bbox, norm_area, edge_gain)
     down_streak: int = 0
     misses: int = 0
     alerted: bool = False
@@ -572,18 +574,85 @@ class DeskDropWatcher:
         self._next_id = 1
         self._tracks: dict[int, _DropTrack] = {}
         self._last_alert_ts = -1e9
+        self._frames_seen = 0
+        self._person_history: deque[tuple[float, list[dict[str, Any]]]] = deque(maxlen=12)
 
     def reset_baseline(self) -> None:
         self._mog = None
         self._tracks.clear()
+        self._frames_seen = 0
+        self._person_history.clear()
 
     def _ensure_init(self, h: int, w: int) -> None:
         import cv2
 
         if self._mog is None:
-            self._mog = cv2.createBackgroundSubtractorMOG2(history=200, varThreshold=32, detectShadows=False)
+            self._mog = cv2.createBackgroundSubtractorMOG2(history=250, varThreshold=36, detectShadows=True)
+            self._mog.setShadowThreshold(0.55)
         if self.polygon and (self._mask is None or self._mask.shape != (h, w)):
             self._mask = polygon_to_mask(self.polygon, w, h)
+
+    @staticmethod
+    def is_shadow_or_reflection(*, luma_ratio: float, delta_chroma: float, edge_gain: float) -> bool:
+        """Pure filter rejecting cast shadows and soft glossy reflections."""
+        if edge_gain < 22.0 and delta_chroma < 10.0:
+            return True
+        if 0.40 <= luma_ratio <= 0.96 and delta_chroma < 14.0 and edge_gain < 36.0:
+            return True
+        return False
+
+    @staticmethod
+    def evaluate_drop_track(
+        *,
+        points: list[tuple[float, float, float, dict[str, float], float, float]],
+        down_streak: int,
+        sensitivity: float,
+        near_person_corridor: bool,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Evaluate whether a tracked blob exhibits physically plausible free-fall drop kinematics."""
+        sens = max(0.1, min(0.95, float(sensitivity)))
+        min_dy = 0.13 - sens * 0.06  # sens=0.50 -> 0.10
+        min_vel = 0.36 - sens * 0.18  # sens=0.50 -> 0.27 /s
+        min_dt = 0.18
+        max_dt = 0.95
+
+        if len(points) < 3 or down_streak < 2:
+            return False, {}
+
+        t0, x0, y0, _, _, _ = points[0]
+        t1, x1, y1, _, _, _ = points[-1]
+        dt = t1 - t0
+        total_dy = y1 - y0
+        total_dx = abs(x1 - x0)
+        vel = total_dy / max(0.05, dt)
+        avg_edge = sum(float(p[5]) for p in points) / len(points)
+
+        meta = {
+            "total_dy": round(total_dy, 4),
+            "total_dx": round(total_dx, 4),
+            "velocity": round(vel, 3),
+            "duration_sec": round(dt, 2),
+            "edge_gain": round(avg_edge, 1),
+        }
+
+        if not (min_dt <= dt <= max_dt):
+            return False, meta
+        if total_dy < min_dy or total_dy < 2.0 * total_dx or vel < min_vel:
+            return False, meta
+        if near_person_corridor and (vel < max(min_vel * 1.35, 0.36) or avg_edge < 45.0):
+            return False, meta
+        return True, meta
+
+    @staticmethod
+    def _box_in_person_corridor(box: dict[str, float], recent_person_boxes: list[dict[str, Any]]) -> bool:
+        """Return True if box sits beside or just below a person's torso/legs (shadow/reflection zone)."""
+        cx, cy = box_center(box)
+        for pb in recent_person_boxes:
+            px1, py1, px2, py2 = float(pb["x1"]), float(pb["y1"]), float(pb["x2"]), float(pb["y2"])
+            ph = max(0.0, py2 - py1)
+            if (px1 - 0.15) <= cx <= (px2 + 0.15) and (py1 + 0.25 * ph) <= cy <= (py2 + 0.18 * ph):
+                return True
+        return False
 
     def update(
         self,
@@ -599,37 +668,70 @@ class DeskDropWatcher:
 
         h, w = frame_bgr.shape[:2]
         self._ensure_init(h, w)
-        fg = self._mog.apply(frame_bgr, learningRate=0.015)
+        raw_fg = self._mog.apply(frame_bgr, learningRate=0.015)
+        self._frames_seen += 1
+
+        self._person_history.append((now_ts, list(person_boxes)))
+        while self._person_history and (now_ts - self._person_history[0][0]) > 1.0:
+            self._person_history.popleft()
+
+        # Background warmup guard
+        if self._frames_seen < 25:
+            return None
+
+        # Strict non-shadow foreground (ignore MOG2 shadow value 127)
+        fg = np.where(raw_fg > 200, 255, 0).astype(np.uint8)
 
         # Global lighting glitch guard
-        if float((fg > 0).mean()) > 0.25:
+        if float((fg > 0).mean()) > 0.20:
             self._tracks.clear()
             return None
 
         if self._mask is not None:
             fg = cv2.bitwise_and(fg, fg, mask=self._mask)
 
-        # Mask out dilated person boxes so arms/bending/chairs don't trigger object drop
+        # Mask out current person boxes generously
         for pb in person_boxes:
             pw = float(pb["x2"]) - float(pb["x1"])
             ph = float(pb["y2"]) - float(pb["y1"])
-            px1 = max(0, int((float(pb["x1"]) - pw * 0.12) * w))
-            py1 = max(0, int((float(pb["y1"]) - ph * 0.08) * h))
-            px2 = min(w, int((float(pb["x2"]) + pw * 0.12) * w))
-            py2 = min(h, int((float(pb["y2"]) + ph * 0.08) * h))
+            pad_x = max(0.03, pw * 0.25)
+            pad_top = max(0.02, ph * 0.12)
+            pad_bot = max(0.03, ph * 0.18)
+            px1 = max(0, int((float(pb["x1"]) - pad_x) * w))
+            py1 = max(0, int((float(pb["y1"]) - pad_top) * h))
+            px2 = min(w, int((float(pb["x2"]) + pad_x) * w))
+            py2 = min(h, int((float(pb["y2"]) + pad_bot) * h))
             fg[py1:py2, px1:px2] = 0
+
+        # Mask out recent person trails (<= 0.8s) to suppress walking ghost blobs
+        recent_persons: list[dict[str, Any]] = []
+        for ts, pbs in self._person_history:
+            if (now_ts - ts) <= 0.8:
+                recent_persons.extend(pbs)
+                for pb in pbs:
+                    pw = float(pb["x2"]) - float(pb["x1"])
+                    ph = float(pb["y2"]) - float(pb["y1"])
+                    pad_x = max(0.02, pw * 0.16)
+                    pad_top = max(0.015, ph * 0.10)
+                    pad_bot = max(0.02, ph * 0.12)
+                    px1 = max(0, int((float(pb["x1"]) - pad_x) * w))
+                    py1 = max(0, int((float(pb["y1"]) - pad_top) * h))
+                    px2 = min(w, int((float(pb["x2"]) + pad_x) * w))
+                    py2 = min(h, int((float(pb["y2"]) + pad_bot) * h))
+                    fg[py1:py2, px1:px2] = 0
 
         kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, kernel)
         contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
+        bg_bgr = self._mog.getBackgroundImage()
         frame_area = float(w * h)
         zones = ignore_zones or []
-        cands: list[tuple[float, float, dict[str, float]]] = []
+        cands: list[tuple[float, float, dict[str, float], float, float]] = []
         for cnt in contours:
             area = cv2.contourArea(cnt)
             norm_area = area / frame_area
-            if norm_area < 0.0003 or norm_area > 0.08:
+            if norm_area < 0.0005 or norm_area > 0.035:
                 continue
             x, y, bw, bh = cv2.boundingRect(cnt)
             box = {
@@ -640,12 +742,41 @@ class DeskDropWatcher:
             }
             if zones and box_in_any_polygon(box, zones):
                 continue
-            cx, cy = box_center(box)
-            cands.append((cx, cy, box))
 
-        sens = max(0.1, min(0.95, float(sensitivity)))
-        min_dy = 0.070 - sens * 0.035  # sens=0.5 -> ~0.0525
-        min_vel = 0.12 - sens * 0.06   # normalized height/sec
+            edge_gain = 60.0
+            if bg_bgr is not None and bw > 0 and bh > 0:
+                p_cur = frame_bgr[y : y + bh, x : x + bw]
+                p_bg = bg_bgr[y : y + bh, x : x + bw]
+                cur_ycc = cv2.cvtColor(p_cur, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+                bg_ycc = cv2.cvtColor(p_bg, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+                cur_y = float(cur_ycc[:, :, 0].mean())
+                bg_y = max(1.0, float(bg_ycc[:, :, 0].mean()))
+                luma_ratio = cur_y / bg_y
+                d_cr = float(np.abs(cur_ycc[:, :, 1] - bg_ycc[:, :, 1]).mean())
+                d_cb = float(np.abs(cur_ycc[:, :, 2] - bg_ycc[:, :, 2]).mean())
+                delta_chroma = math.hypot(d_cr, d_cb)
+
+                cur_g = cv2.cvtColor(p_cur, cv2.COLOR_BGR2GRAY)
+                bg_g = cv2.cvtColor(p_bg, cv2.COLOR_BGR2GRAY)
+                cur_mag = cv2.magnitude(
+                    cv2.Sobel(cur_g, cv2.CV_32F, 1, 0, ksize=3),
+                    cv2.Sobel(cur_g, cv2.CV_32F, 0, 1, ksize=3),
+                )
+                bg_mag = cv2.magnitude(
+                    cv2.Sobel(bg_g, cv2.CV_32F, 1, 0, ksize=3),
+                    cv2.Sobel(bg_g, cv2.CV_32F, 0, 1, ksize=3),
+                )
+                edge_gain = float(np.abs(cur_mag - bg_mag).mean())
+
+                if self.is_shadow_or_reflection(
+                    luma_ratio=luma_ratio,
+                    delta_chroma=delta_chroma,
+                    edge_gain=edge_gain,
+                ):
+                    continue
+
+            cx, cy = box_center(box)
+            cands.append((cx, cy, box, norm_area, edge_gain))
 
         unmatched_t = set(self._tracks.keys())
         unmatched_c = set(range(len(cands)))
@@ -654,12 +785,13 @@ class DeskDropWatcher:
             tr = self._tracks[tid]
             if not tr.points:
                 continue
-            _, px, py, _ = tr.points[-1]
-            for ci, (cx, cy, _) in enumerate(cands):
+            _, px, py, _, prev_area, _ = tr.points[-1]
+            for ci, (cx, cy, _, norm_area, _) in enumerate(cands):
                 dx = cx - px
                 dy = cy - py
                 dist = math.hypot(dx, dy)
-                if dist <= 0.16 and dy >= -0.02:
+                area_ratio = norm_area / max(prev_area, 1e-6)
+                if dist <= 0.18 and dy >= -0.015 and 0.25 <= area_ratio <= 4.0:
                     pairs.append((-dist, tid, ci))
         pairs.sort(key=lambda x: x[0], reverse=True)
         emitted: dict[str, Any] | None = None
@@ -672,31 +804,36 @@ class DeskDropWatcher:
             unmatched_t.discard(tid)
             unmatched_c.discard(ci)
             tr = self._tracks[tid]
-            cx, cy, box = cands[ci]
-            _, _, py, _ = tr.points[-1]
-            if cy > py + 0.006:
+            cx, cy, box, norm_area, edge_gain = cands[ci]
+            _, _, py, _, _, _ = tr.points[-1]
+            if cy > py + 0.015:
                 tr.down_streak += 1
             else:
                 tr.down_streak = max(0, tr.down_streak - 1)
-            tr.points.append((now_ts, cx, cy, box))
+            tr.points.append((now_ts, cx, cy, box, norm_area, edge_gain))
             tr.misses = 0
 
             if (
                 emitted is None
                 and not tr.alerted
-                and tr.down_streak >= 3
-                and len(tr.points) >= 3
                 and (now_ts - self._last_alert_ts) >= 5.0
             ):
-                t0, x0, y0, _ = tr.points[0]
-                t1, x1, y1, end_box = tr.points[-1]
-                dt = max(0.05, t1 - t0)
-                total_dy = y1 - y0
-                total_dx = abs(x1 - x0)
-                vel = total_dy / dt
-                if total_dy >= min_dy and total_dy >= 1.5 * total_dx and vel >= min_vel and dt <= 1.8:
+                start_box = tr.points[0][3]
+                end_box = tr.points[-1][3]
+                near_corridor = self._box_in_person_corridor(start_box, recent_persons) or self._box_in_person_corridor(
+                    end_box, recent_persons
+                )
+                passed, meta = self.evaluate_drop_track(
+                    points=list(tr.points),
+                    down_streak=tr.down_streak,
+                    sensitivity=sensitivity,
+                    near_person_corridor=near_corridor,
+                )
+                if passed:
                     tr.alerted = True
                     self._last_alert_ts = now_ts
+                    total_dy = float(meta["total_dy"])
+                    vel = float(meta["velocity"])
                     conf = min(0.90, 0.50 + total_dy * 3.0)
                     emitted = {
                         "alert_type": "desk_drop",
@@ -706,26 +843,21 @@ class DeskDropWatcher:
                         "confidence": round(conf, 3),
                         "zone_name": self.zone_name,
                         "bbox": [end_box],
-                        "meta": {
-                            "total_dy": round(total_dy, 4),
-                            "total_dx": round(total_dx, 4),
-                            "velocity": round(vel, 3),
-                            "duration_sec": round(dt, 2),
-                        },
+                        "meta": meta,
                     }
 
         for ci in unmatched_c:
-            cx, cy, box = cands[ci]
+            cx, cy, box, norm_area, edge_gain = cands[ci]
             tid = self._next_id
             self._next_id += 1
             tr = _DropTrack(track_id=tid)
-            tr.points.append((now_ts, cx, cy, box))
+            tr.points.append((now_ts, cx, cy, box, norm_area, edge_gain))
             self._tracks[tid] = tr
 
         for tid in list(unmatched_t):
             tr = self._tracks[tid]
             tr.misses += 1
-            if tr.misses >= 4 or (tr.points and (now_ts - tr.points[-1][0]) > 2.0):
+            if tr.misses >= 3 or (tr.points and (now_ts - tr.points[-1][0]) > 1.2):
                 del self._tracks[tid]
 
         return emitted
@@ -786,6 +918,7 @@ class SafetyMonitorWorker:
         pose_detector: PoseFallDetector,
         notifier: AlertNotifier,
         events_bus,
+        people_detector: Any | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -794,6 +927,7 @@ class SafetyMonitorWorker:
         self.pose_detector = pose_detector
         self.notifier = notifier
         self.events = events_bus
+        self.people_detector = people_detector
 
         self._cfg_lock = threading.Lock()
         self._cfg = self.db.get_safety_config()
@@ -969,6 +1103,28 @@ class SafetyMonitorWorker:
         if updated:
             self.events.publish("safety_alert_update", updated)
 
+    def _overlaps_yolo_person(self, frame_bgr, boxes: list[dict[str, Any]]) -> bool:
+        """Secondary person-overlap verification via PeopleDetector before emitting object-drop alerts."""
+        if not boxes or self.people_detector is None or not getattr(self.people_detector, "loaded", False):
+            return False
+        try:
+            res = self.people_detector.detect_bgr(frame_bgr, conf=0.22, imgsz=640)
+            pboxes = res.get("boxes") or []
+        except Exception as exc:
+            logger.debug("Safety secondary YOLO verify failed: %s", exc)
+            return False
+        for ab in boxes:
+            cx, cy = box_center(ab)
+            for pb in pboxes:
+                if bbox_iou(ab, pb) >= 0.05:
+                    return True
+                px1, py1, px2, py2 = float(pb["x1"]), float(pb["y1"]), float(pb["x2"]), float(pb["y2"])
+                pw = px2 - px1
+                ph = py2 - py1
+                if (px1 - pw * 0.18) <= cx <= (px2 + pw * 0.18) and (py1 - ph * 0.10) <= cy <= (py2 + ph * 0.15):
+                    return True
+        return False
+
     def _channel_loop(self, channel_id: int, ch_stop: threading.Event) -> None:
         import cv2
         import numpy as np
@@ -1103,22 +1259,28 @@ class SafetyMonitorWorker:
                         ):
                             self._emit_alert(channel_id, frame, alert_ev, cfg)
 
-                    # 2. Person Fall detection (also supplies person bboxes to trophy/desk watchers)
+                    # 2. Person Fall detection (also supplies fresh person bboxes to trophy/desk watchers)
+                    fall_conf = float(cfg.get("fall_conf", 0.45))
                     pose_interval = 2.0 if is_calm else self.settings.safety_pose_interval_sec
-                    need_pose = (
-                        self.pose_detector.loaded
-                        and (cfg.get("fall_enabled", True) or cfg.get("trophy_enabled", True) or cfg.get("desk_drop_enabled", True))
-                        and (now_ts - last_pose_ts) >= pose_interval
+                    watch_active = bool(watch_zones) and (
+                        bool(cfg.get("desk_drop_enabled", True)) or bool(cfg.get("trophy_enabled", True))
+                    )
+                    need_pose = self.pose_detector.loaded and (
+                        cfg.get("fall_enabled", True) or watch_active
+                    ) and (
+                        (now_ts - last_pose_ts) >= pose_interval
+                        or (watch_active and motion_mean >= 1.0)
                     )
                     if need_pose:
                         last_pose_ts = now_ts
                         pose_dets = self.pose_detector.detect_bgr(
-                            frame, conf=float(cfg.get("fall_conf", 0.45))
+                            frame, conf=min(0.25, fall_conf)
                         )
                         last_person_boxes = pose_dets
                         if cfg.get("fall_enabled", True):
+                            fall_dets = [d for d in pose_dets if float(d.get("conf", 0.0)) >= fall_conf]
                             for alert_ev in fall_tracker.update(
-                                pose_dets,
+                                fall_dets,
                                 now_ts=now_ts,
                                 ignore_zones=person_ignores,
                                 confirm_sec=float(cfg.get("fall_confirm_sec", 3.5)),
@@ -1143,7 +1305,10 @@ class SafetyMonitorWorker:
                                 sensitivity=float(cfg.get("trophy_sensitivity", 0.55)),
                             )
                             if ev:
-                                self._emit_alert(channel_id, frame, ev, cfg)
+                                if self._overlaps_yolo_person(frame, ev.get("bbox") or []):
+                                    logger.info("Suppressed trophy_drop on D%s due to YOLO person overlap", channel_id)
+                                else:
+                                    self._emit_alert(channel_id, frame, ev, cfg)
                     for k in list(trophy_watchers.keys()):
                         if k not in active_trophy_keys:
                             trophy_watchers.pop(k, None)
@@ -1167,7 +1332,10 @@ class SafetyMonitorWorker:
                                 sensitivity=float(cfg.get("desk_drop_sensitivity", 0.50)),
                             )
                             if ev:
-                                self._emit_alert(channel_id, frame, ev, cfg)
+                                if self._overlaps_yolo_person(frame, ev.get("bbox") or []):
+                                    logger.info("Suppressed desk_drop on D%s due to YOLO person overlap", channel_id)
+                                else:
+                                    self._emit_alert(channel_id, frame, ev, cfg)
                     for k in list(desk_watchers.keys()):
                         if k not in active_desk_keys:
                             desk_watchers.pop(k, None)
