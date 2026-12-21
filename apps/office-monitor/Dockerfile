@@ -34,7 +34,15 @@ RUN mkdir -p /app/models/face /app/models/reid \
        -o /tmp/yolo11s.pt \
     && cd /tmp \
     && python3 -c "from ultralytics import YOLO; m = YOLO('/tmp/yolo11s.pt'); out = m.export(format='onnx', imgsz=960, dynamic=True); import shutil; shutil.move(str(out), '/app/models/yolo11s.onnx')" \
-    && rm -f /tmp/yolo11s.pt
+    && rm -f /tmp/yolo11s.pt \
+    && curl -fsSL -L "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11s-pose.pt" \
+       -o /tmp/yolo11s-pose.pt \
+    && python3 -c "from ultralytics import YOLO; m = YOLO('/tmp/yolo11s-pose.pt'); out = m.export(format='onnx', imgsz=640, dynamic=True); import shutil; shutil.move(str(out), '/app/models/yolo11s-pose.onnx')" \
+    && rm -f /tmp/yolo11s-pose.pt \
+    && curl -fsSL -L "https://huggingface.co/rabahdev/fire-smoke-yolov8n/resolve/main/best.pt" \
+       -o /tmp/fire_smoke.pt \
+    && python3 -c "import json, shutil; from ultralytics import YOLO; m = YOLO('/tmp/fire_smoke.pt'); json.dump({str(k): str(v) for k, v in m.names.items()}, open('/app/models/fire_smoke_classes.json', 'w', encoding='utf-8'), ensure_ascii=False); out = m.export(format='onnx', imgsz=640, dynamic=True); shutil.move(str(out), '/app/models/fire_smoke.onnx')" \
+    && rm -f /tmp/fire_smoke.pt
 
 RUN curl -fsSL -L "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip" -o /tmp/buffalo_s.zip \
     && curl -fsSL -L "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip" -o /tmp/buffalo_l.zip \
@@ -66,7 +74,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir -r /app/requirements.txt
+ARG PIP_INDEX_URL=""
+RUN pip install --no-cache-dir --default-timeout=120 --retries=5 -i "${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}" --extra-index-url https://pypi.org/simple -r /app/requirements.txt
 
 RUN mkdir -p /data
 COPY --from=model-builder /app/models /app/models

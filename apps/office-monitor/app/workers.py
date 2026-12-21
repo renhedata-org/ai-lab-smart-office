@@ -196,6 +196,7 @@ class MonitorOrchestrator:
         asr: ASREngine,
         summarizer: DailySummarizer,
         reid: PersonRecognitionEngine | None = None,
+        safety_worker: Any | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -204,6 +205,7 @@ class MonitorOrchestrator:
         self.asr = asr
         self.summarizer = summarizer
         self.reid = reid
+        self.safety_worker = safety_worker
         self.events = EventBus()
         self.door_worker = (
             EntranceMonitorWorker(settings, db, nvr, detector, reid, self.events)
@@ -271,9 +273,15 @@ class MonitorOrchestrator:
         if self.door_worker:
             self.door_worker.start()
 
+        if self.safety_worker:
+            self.safety_worker.start()
+
     def stop(self) -> None:
         self._stop_event.set()
         self._poll_trigger.set()
+
+        if self.safety_worker:
+            self.safety_worker.stop()
 
         if self.door_worker:
             self.door_worker.stop()

@@ -55,6 +55,19 @@ class Settings(BaseSettings):
     door_fps: int = Field(default=5, ge=2, le=10)
     zone_reid_interval_polls: int = Field(default=2, ge=1, le=20)
 
+    safety_enabled: bool = Field(default=True)
+    safety_fps: int = Field(default=5, ge=1, le=10)
+    safety_fire_interval_sec: float = Field(default=1.0, ge=0.2, le=10.0)
+    safety_pose_interval_sec: float = Field(default=0.35, ge=0.1, le=2.0)
+
+    bark_server_url: str = Field(default="https://api.day.app")
+    bark_device_key: str = Field(default="")
+    bark_group: str = Field(default="智慧办公室预警")
+    bark_ttl: int = Field(default=600, ge=60, le=86400)
+    webhook_url: str = Field(default="")
+    webhook_secret: str = Field(default="")
+    public_base_url: str = Field(default="")
+
     audio_live_enabled: bool = Field(default=True)
     audio_vad_threshold: float = Field(default=0.45, ge=0.1, le=0.95)
     audio_min_silence_sec: float = Field(default=0.95, ge=0.3, le=4.0)
@@ -117,6 +130,13 @@ class Settings(BaseSettings):
         p = self.data_path / "persons"
         for sub in ("avatars", "faces", "events"):
             (p / sub).mkdir(parents=True, exist_ok=True)
+        return p
+
+    @property
+    def alerts_path(self) -> Path:
+        """Ensure and return safety alert snapshot storage root path."""
+        p = self.data_path / "alerts"
+        p.mkdir(parents=True, exist_ok=True)
         return p
 
     @property

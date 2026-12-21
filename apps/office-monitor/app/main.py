@@ -31,9 +31,12 @@ from .auth import (
 from .config import get_settings
 from .db import Database
 from .ffmpeg_hw import get_hw_caps
+from .notifier import AlertNotifier, verify_alert_image_token
 from .nvr import NVRClient
 from .onnx_session import active_provider, session_providers
 from .reid import PersonRecognitionEngine
+from .safety import SafetyMonitorWorker
+from .safety_models import FireSmokeDetector, PoseFallDetector
 from .summarizer import DailySummarizer
 from .video import LiveStreamHub, PlaybackStreamManager
 from .vision import PeopleDetector
@@ -162,6 +165,63 @@ class TranscriptCleanupRequest(BaseModel):
     date: str | None = None
 
 
+class SafetyWatchZoneModel(BaseModel):
+    name: str = Field(default="守护区域", max_length=40)
+    kind: Literal["trophy", "desk"] = "desk"
+    points: list[tuple[float, float]] = Field(min_length=3, max_length=32)
+
+
+class SafetyChannelZonesModel(BaseModel):
+    fire_ignore_zones: list[list[tuple[float, float]]] = Field(default_factory=list, max_length=20)
+    watch_zones: list[SafetyWatchZoneModel] = Field(default_factory=list, max_length=20)
+
+
+class SafetyConfigUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    channels: list[int] | None = None
+    fire_enabled: bool | None = None
+    fire_conf: float | None = Field(default=None, ge=0.15, le=0.95)
+    smoke_conf: float | None = Field(default=None, ge=0.15, le=0.95)
+    fire_confirm_frames: int | None = Field(default=None, ge=1, le=15)
+    fall_enabled: bool | None = None
+    fall_conf: float | None = Field(default=None, ge=0.15, le=0.95)
+    fall_confirm_sec: float | None = Field(default=None, ge=0.5, le=20.0)
+    trophy_enabled: bool | None = None
+    trophy_channel_id: int | None = Field(default=None, ge=1, le=64)
+    trophy_sensitivity: float | None = Field(default=None, ge=0.1, le=0.95)
+    desk_drop_enabled: bool | None = None
+    desk_drop_sensitivity: float | None = Field(default=None, ge=0.1, le=0.95)
+    cooldown_sec: int | None = Field(default=None, ge=5, le=3600)
+    bark_enabled: bool | None = None
+    bark_server_url: str | None = Field(default=None, max_length=300)
+    bark_device_key: str | None = Field(default=None, max_length=500)
+    bark_group: str | None = Field(default=None, max_length=40)
+    bark_ttl: int | None = Field(default=None, ge=60, le=86400)
+    bark_critical_for_fire_fall: bool | None = None
+    webhook_enabled: bool | None = None
+    webhook_url: str | None = Field(default=None, max_length=500)
+    webhook_secret: str | None = Field(default=None, max_length=200)
+    public_base_url: str | None = Field(default=None, max_length=300)
+    channel_zones: dict[str, SafetyChannelZonesModel] | None = None
+
+
+class SafetyAlertPatchRequest(BaseModel):
+    status: Literal["open", "acknowledged", "false_positive"]
+
+
+class SafetyTestNotifyRequest(BaseModel):
+    bark_enabled: bool | None = None
+    bark_server_url: str | None = None
+    bark_device_key: str | None = None
+    bark_group: str | None = None
+    bark_ttl: int | None = None
+    bark_critical_for_fire_fall: bool | None = None
+    webhook_enabled: bool | None = None
+    webhook_url: str | None = None
+    webhook_secret: str | None = None
+    public_base_url: str | None = None
+
+
 def _today_str() -> str:
     settings = get_settings()
     return datetime.now(settings.tz).strftime("%Y-%m-%d")
@@ -281,7 +341,20 @@ async def lifespan(app: FastAPI):
     )
     summarizer = DailySummarizer(settings)
     reid = PersonRecognitionEngine(settings, db)
+    fire_detector = FireSmokeDetector(settings.models_path)
+    pose_detector = PoseFallDetector(settings.models_path)
+    notifier = AlertNotifier(settings)
     orchestrator = MonitorOrchestrator(settings, db, nvr, detector, asr, summarizer, reid=reid)
+    safety_worker = SafetyMonitorWorker(
+        settings,
+        db,
+        nvr,
+        fire_detector,
+        pose_detector,
+        notifier,
+        orchestrator.events,
+    )
+    orchestrator.safety_worker = safety_worker
     video_hub = LiveStreamHub(nvr)
     playback_mgr = PlaybackStreamManager(nvr, settings)
     health_cache = SystemHealthCache(nvr, summarizer, asr)
@@ -293,6 +366,10 @@ async def lifespan(app: FastAPI):
     app.state.asr = asr
     app.state.summarizer = summarizer
     app.state.reid = reid
+    app.state.fire_detector = fire_detector
+    app.state.pose_detector = pose_detector
+    app.state.notifier = notifier
+    app.state.safety_worker = safety_worker
     app.state.orchestrator = orchestrator
     app.state.video_hub = video_hub
     app.state.playback_mgr = playback_mgr
@@ -367,8 +444,11 @@ def health(request: Request) -> dict[str, Any]:
         "yolo_model": detector.model_path_used,
         "face_loaded": reid.face_loaded,
         "reid_loaded": reid.reid_loaded,
+        "fire_loaded": request.app.state.fire_detector.loaded,
+        "pose_loaded": request.app.state.pose_detector.loaded,
         "inference_provider": active_provider(),
         "door_state": door_status.get("state", "stopped"),
+        "safety_running_channels": request.app.state.safety_worker.get_status().get("running_channels", 0),
         "asr_loaded": asr.loaded,
         "asr_reachable": asr_info["reachable"],
         "asr_model": asr_info["model"],
@@ -441,6 +521,9 @@ def get_dashboard(
     jobs = db.list_backfill_jobs(limit=10)
     people_overview = db.get_person_daily_overview(target_date)
     door_status = orchestrator.door_worker.get_status() if orchestrator.door_worker else {"state": "disabled"}
+    safety_status = request.app.state.safety_worker.get_status()
+    safety_today_alerts = db.count_safety_alerts(target_date)
+    safety_open_alerts = db.count_safety_alerts(target_date, only_open=True)
 
     system_health = request.app.state.health_cache.get()
 
@@ -453,6 +536,9 @@ def get_dashboard(
         "in_office_persons": people_overview["in_office_persons"],
         "zone_presence": people_overview["zone_presence"],
         "door_status": door_status,
+        "safety_status": safety_status,
+        "safety_today_alerts": safety_today_alerts,
+        "safety_open_alerts": safety_open_alerts,
         "counted_channels": counted_channels,
         "audio_active_channels": audio_active_channels,
         "peak_count": peak_count,
@@ -476,6 +562,8 @@ def get_dashboard(
             "asr_loaded": asr.loaded,
             "face_loaded": request.app.state.reid.face_loaded,
             "reid_loaded": request.app.state.reid.reid_loaded,
+            "fire_loaded": request.app.state.fire_detector.loaded,
+            "pose_loaded": request.app.state.pose_detector.loaded,
             "inference_provider": active_provider(),
             "inference_providers": session_providers(),
             "ffmpeg_nvdec": get_hw_caps().nvdec_ok,
@@ -1202,6 +1290,163 @@ def get_person_image(
     root_resolved = settings.persons_path.resolve()
     if not abs_path.is_relative_to(root_resolved) or not abs_path.is_file():
         raise HTTPException(status_code=404, detail="图片不存在")
+    return FileResponse(str(abs_path), media_type="image/jpeg")
+
+
+# ------------------------------------------------------------------
+# Visual Safety Alerts (Fire/Smoke, Fall, Trophy Rack, Desk Drop)
+# ------------------------------------------------------------------
+def _safety_config_response(db: Database, settings) -> dict[str, Any]:
+    cfg = db.get_safety_config()
+    cfg["env_defaults"] = {
+        "bark_server_url": settings.bark_server_url,
+        "bark_device_key_set": bool((settings.bark_device_key or "").strip()),
+        "bark_group": settings.bark_group,
+        "bark_ttl": settings.bark_ttl,
+        "webhook_url_set": bool((settings.webhook_url or "").strip()),
+        "public_base_url": settings.public_base_url,
+    }
+    return cfg
+
+
+@app.get("/api/safety/overview")
+def safety_overview(
+    request: Request,
+    date: str | None = Query(default=None),
+    channel_id: int | None = Query(default=None),
+    alert_type: str | None = Query(default=None),
+    status_filter: str | None = Query(default=None, alias="status"),
+    limit: int = Query(default=200, ge=1, le=500),
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    settings = request.app.state.settings
+    safety_worker: SafetyMonitorWorker = request.app.state.safety_worker
+    target_date = date or _today_str()
+    alerts = db.list_safety_alerts(
+        date_str=target_date,
+        channel_id=channel_id,
+        alert_type=alert_type or None,
+        status=status_filter or None,
+        limit=limit,
+    )
+    return {
+        "date": target_date,
+        "today_total": db.count_safety_alerts(target_date),
+        "today_open": db.count_safety_alerts(target_date, only_open=True),
+        "alerts": alerts,
+        "config": _safety_config_response(db, settings),
+        "status": safety_worker.get_status(),
+    }
+
+
+@app.get("/api/safety/config")
+def get_safety_config_endpoint(
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    return _safety_config_response(request.app.state.db, request.app.state.settings)
+
+
+@app.put("/api/safety/config")
+def put_safety_config_endpoint(
+    payload: SafetyConfigUpdateRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    settings = request.app.state.settings
+    safety_worker: SafetyMonitorWorker = request.app.state.safety_worker
+    patch = payload.model_dump(exclude_none=True)
+    db.save_safety_config(patch)
+    safety_worker.reload_config()
+    return _safety_config_response(db, settings)
+
+
+@app.post("/api/safety/test-notify")
+async def test_safety_notify_endpoint(
+    payload: SafetyTestNotifyRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    notifier: AlertNotifier = request.app.state.notifier
+    cfg = db.get_safety_config()
+    cfg.update(payload.model_dump(exclude_none=True))
+    return await asyncio.to_thread(notifier.send_test, cfg)
+
+
+@app.post("/api/safety/reset-baseline/{channel_id}")
+def reset_safety_baseline_endpoint(
+    channel_id: int,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    _validate_channel_id(channel_id, request.app.state.settings)
+    request.app.state.safety_worker.reset_baseline(channel_id)
+    return {"ok": True, "channel_id": channel_id}
+
+
+@app.patch("/api/safety/alerts/{alert_id}")
+def patch_safety_alert_endpoint(
+    alert_id: int,
+    payload: SafetyAlertPatchRequest,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    db: Database = request.app.state.db
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    updated = db.update_safety_alert_status(alert_id, payload.status)
+    if not updated:
+        raise HTTPException(status_code=404, detail="未找到该预警记录")
+    orchestrator.events.publish("safety_alert_update", updated)
+    return updated
+
+
+@app.delete("/api/safety/alerts/{alert_id}")
+def delete_safety_alert_endpoint(
+    alert_id: int,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, bool]:
+    db: Database = request.app.state.db
+    settings = request.app.state.settings
+    orchestrator: MonitorOrchestrator = request.app.state.orchestrator
+    snap = db.delete_safety_alert(alert_id)
+    if snap is None:
+        raise HTTPException(status_code=404, detail="未找到该预警记录")
+    if snap:
+        abs_p = (settings.data_path / snap).resolve()
+        alerts_root = settings.alerts_path.resolve()
+        if abs_p.is_relative_to(alerts_root) and abs_p.is_file():
+            abs_p.unlink(missing_ok=True)
+    orchestrator.events.publish("safety_alert_update", {"id": alert_id, "deleted": True})
+    return {"deleted": True}
+
+
+@app.get("/api/safety/alerts/{alert_id}/image.jpg")
+def get_safety_alert_image(
+    alert_id: int,
+    request: Request,
+    exp: int | None = Query(default=None),
+    token: str | None = Query(default=None),
+    user: str | None = Depends(get_current_user),
+) -> FileResponse:
+    settings = request.app.state.settings
+    authorized = bool(user)
+    if not authorized and exp is not None and token:
+        secret = settings.resolve_session_secret()
+        authorized = verify_alert_image_token(alert_id, exp, token, secret)
+    if not authorized:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="未授权访问告警抓图")
+
+    alert = request.app.state.db.get_safety_alert(alert_id)
+    if not alert or not alert.get("snapshot_path"):
+        raise HTTPException(status_code=404, detail="告警抓图不存在")
+    abs_path = (settings.data_path / alert["snapshot_path"]).resolve()
+    alerts_root = settings.alerts_path.resolve()
+    if not abs_path.is_relative_to(alerts_root) or not abs_path.is_file():
+        raise HTTPException(status_code=404, detail="告警抓图文件不存在")
     return FileResponse(str(abs_path), media_type="image/jpeg")
 
 

@@ -10,6 +10,7 @@ import {
   MessageSquareText,
   Moon,
   RefreshCw,
+  ShieldAlert,
   Sun,
   Undo2,
   UserCheck,
@@ -54,12 +55,13 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
-type SectionId = "overview" | "people" | "playback" | "conversations" | "recordings" | "assistant";
+type SectionId = "overview" | "people" | "safety" | "playback" | "conversations" | "recordings" | "assistant";
 
 // Each page ships as its own chunk; the shell and data layer stay in the entry.
 const panelLoaders = {
   overview: () => import("@/components/office/overview-panel"),
   people: () => import("@/components/office/people-panel"),
+  safety: () => import("@/components/office/safety-panel"),
   playback: () => import("@/components/office/playback-panel"),
   conversations: () => import("@/components/office/conversations-panel"),
   recordings: () => import("@/components/office/recordings-panel"),
@@ -67,6 +69,7 @@ const panelLoaders = {
 } satisfies Record<SectionId, () => Promise<unknown>>;
 const OverviewPanel = lazy(() => panelLoaders.overview().then((m) => ({ default: m.OverviewPanel })));
 const PeoplePanel = lazy(() => panelLoaders.people().then((m) => ({ default: m.PeoplePanel })));
+const SafetyPanel = lazy(() => panelLoaders.safety().then((m) => ({ default: m.SafetyPanel })));
 const PlaybackPanel = lazy(() => panelLoaders.playback().then((m) => ({ default: m.PlaybackPanel })));
 const ConversationsPanel = lazy(() =>
   panelLoaders.conversations().then((m) => ({ default: m.ConversationsPanel })),
@@ -184,6 +187,11 @@ const SECTIONS: Record<SectionId, { label: string; description: string; icon: Re
     label: "人员与出入",
     description: "D6 大门人脸与当日衣着 Re-ID 判定进出，核对在场名单与人员档案",
     icon: <UserCheck />,
+  },
+  safety: {
+    label: "安全预警",
+    description: "8 路子码流实时检测明火、烟雾、人员跌倒、D2 奖杯架与物品跌落，支持 Bark / Webhook 推送",
+    icon: <ShieldAlert />,
   },
   playback: {
     label: "视频回放",
@@ -380,7 +388,17 @@ function OfficeSidebar(props: Omit<WorkspaceSidebarProps, "footer"> & SidebarFoo
 
 export default function App() {
   const [authState, setAuthState] = useState<"checking" | "unauth" | "authed">("checking");
-  const [activeSection, setActiveSection] = useState<SectionId>("overview");
+  const [activeSection, setActiveSection] = useState<SectionId>(() => {
+    try {
+      const sec = new URLSearchParams(window.location.search).get("section");
+      if (sec === "safety" || sec === "people" || sec === "playback" || sec === "conversations" || sec === "recordings" || sec === "assistant") {
+        return sec;
+      }
+    } catch {
+      // ignore
+    }
+    return "overview";
+  });
   const [selectedDate, setSelectedDate] = useState("");
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [sseOnline, setSseOnline] = useState(false);
@@ -389,6 +407,7 @@ export default function App() {
   const [username, setUsername] = useState("");
   const [playbackJump, setPlaybackJump] = useState<PlaybackJumpTarget | null>(null);
   const [peopleRefreshSignal, setPeopleRefreshSignal] = useState(0);
+  const [safetyRefreshSignal, setSafetyRefreshSignal] = useState(0);
 
   const { toasts, showToast, dismissToast } = useAnimatedToastStack({
     defaultDuration: 3200,
@@ -561,6 +580,27 @@ export default function App() {
     es.addEventListener("door_event", onPeopleChange);
     es.addEventListener("person_update", onPeopleChange);
 
+    es.addEventListener("safety_alert", (ev) => {
+      try {
+        const alert = JSON.parse(ev.data) as { id?: number; title?: string; channel_id?: number; date_str?: string };
+        notify(`安全预警：D${alert.channel_id ?? "?"} ${alert.title ?? ""}`.trim(), "error");
+        setSafetyRefreshSignal((n) => n + 1);
+        setDashboard((prev) => {
+          if (!prev || (alert.date_str && alert.date_str !== prev.date)) return prev;
+          return {
+            ...prev,
+            safety_today_alerts: (prev.safety_today_alerts ?? 0) + 1,
+            safety_open_alerts: (prev.safety_open_alerts ?? 0) + 1,
+          };
+        });
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener("safety_alert_update", () => {
+      setSafetyRefreshSignal((n) => n + 1);
+    });
+
     return () => {
       es.close();
       setSseOnline(false);
@@ -676,6 +716,14 @@ export default function App() {
         navItem(
           "people",
           dashboard?.real_in_office_count !== undefined ? `${dashboard.real_in_office_count}在岗` : undefined,
+        ),
+        navItem(
+          "safety",
+          (dashboard?.safety_open_alerts ?? 0) > 0
+            ? `${dashboard?.safety_open_alerts}待处理`
+            : (dashboard?.safety_today_alerts ?? 0) > 0
+              ? `${dashboard?.safety_today_alerts}条`
+              : undefined,
         ),
         navItem("playback"),
       ],
@@ -833,6 +881,21 @@ export default function App() {
               refreshSignal={peopleRefreshSignal}
               onJumpToVideo={handleJumpToVideo}
               onToast={notify}
+            />
+          ) : activeSection === "safety" ? (
+            <SafetyPanel
+              date={dashboard.date}
+              channels={dashboard.channels}
+              refreshSignal={safetyRefreshSignal}
+              onJumpToVideo={handleJumpToVideo}
+              onToast={notify}
+              onStatsChange={({ todayTotal, todayOpen }) =>
+                setDashboard((prev) =>
+                  prev
+                    ? { ...prev, safety_today_alerts: todayTotal, safety_open_alerts: todayOpen }
+                    : prev,
+                )
+              }
             />
           ) : activeSection === "playback" ? (
             <PlaybackPanel

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import shutil
 import sqlite3
@@ -190,6 +191,31 @@ class Database:
                     value_json TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS safety_alerts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    date_str TEXT NOT NULL,
+                    event_time TEXT NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    channel_name TEXT NOT NULL DEFAULT '',
+                    alert_type TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'warning',
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL DEFAULT '',
+                    confidence REAL NOT NULL DEFAULT 0.0,
+                    zone_name TEXT NOT NULL DEFAULT '',
+                    bbox_json TEXT NOT NULL DEFAULT '[]',
+                    meta_json TEXT NOT NULL DEFAULT '{}',
+                    snapshot_path TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'open',
+                    push_status TEXT NOT NULL DEFAULT 'pending',
+                    push_detail TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_safety_alerts_date_time
+                    ON safety_alerts(date_str, event_time DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_safety_alerts_status
+                    ON safety_alerts(status, date_str);
                 """
             )
             def _columns(table: str) -> set[str]:
@@ -1005,6 +1031,7 @@ class Database:
             self._conn.execute("DELETE FROM audio_recordings WHERE date_str < ?", (cutoff_date,))
             self._conn.execute("DELETE FROM door_events WHERE date_str < ?", (cutoff_date,))
             self._conn.execute("DELETE FROM person_zone_sightings WHERE date_str < ?", (cutoff_date,))
+            self._conn.execute("DELETE FROM safety_alerts WHERE date_str < ?", (cutoff_date,))
             self._conn.execute(
                 "DELETE FROM person_embeddings WHERE kind = 'body_day' AND date_str != '' AND date_str < ?",
                 (cutoff_date,),
@@ -1017,6 +1044,11 @@ class Database:
             events_root = recordings_root.parent / "persons" / "events"
             if events_root.exists():
                 for child in events_root.iterdir():
+                    if child.is_dir() and len(child.name) == 10 and child.name < cutoff_date:
+                        shutil.rmtree(child, ignore_errors=True)
+            alerts_root = recordings_root.parent / "alerts"
+            if alerts_root.exists():
+                for child in alerts_root.iterdir():
                     if child.is_dir() and len(child.name) == 10 and child.name < cutoff_date:
                         shutil.rmtree(child, ignore_errors=True)
 
@@ -1090,6 +1122,372 @@ class Database:
         cfg["zone_channels"] = [int(c) for c in raw_zones if str(c).isdigit()]
         self.set_kv("door_config", cfg)
         return cfg
+
+    # ------------------------------------------------------------------
+    # Safety monitor config & alerts
+    # ------------------------------------------------------------------
+    DEFAULT_SAFETY_CONFIG: dict[str, Any] = {
+        "enabled": True,
+        "channels": [1, 2, 3, 4, 5, 6, 7, 8],
+        "fire_enabled": True,
+        "fire_conf": 0.45,
+        "smoke_conf": 0.42,
+        "fire_confirm_frames": 4,
+        "fall_enabled": True,
+        "fall_conf": 0.45,
+        "fall_confirm_sec": 3.5,
+        "trophy_enabled": True,
+        "trophy_channel_id": 2,
+        "trophy_sensitivity": 0.55,
+        "desk_drop_enabled": True,
+        "desk_drop_sensitivity": 0.50,
+        "cooldown_sec": 60,
+        "bark_enabled": True,
+        "bark_server_url": "",
+        "bark_device_key": "",
+        "bark_group": "",
+        "bark_ttl": 600,
+        "bark_critical_for_fire_fall": True,
+        "webhook_enabled": False,
+        "webhook_url": "",
+        "webhook_secret": "",
+        "public_base_url": "",
+        "channel_zones": {
+            "1": {"fire_ignore_zones": [], "watch_zones": []},
+            "2": {
+                "fire_ignore_zones": [
+                    [[0.25, 0.64], [0.76, 0.64], [0.76, 1.00], [0.25, 1.00]],
+                    [[0.41, 0.14], [0.81, 0.14], [0.81, 0.55], [0.41, 0.55]],
+                ],
+                "watch_zones": [
+                    {
+                        "name": "D2 奖牌奖杯展示架",
+                        "kind": "trophy",
+                        "points": [[0.81, 0.21], [0.99, 0.21], [0.99, 0.88], [0.81, 0.88]],
+                    }
+                ],
+            },
+            "3": {
+                "fire_ignore_zones": [],
+                "watch_zones": [
+                    {
+                        "name": "工位长桌",
+                        "kind": "desk",
+                        "points": [[0.06, 0.22], [0.58, 0.22], [0.58, 0.92], [0.06, 0.92]],
+                    }
+                ],
+            },
+            "4": {
+                "fire_ignore_zones": [
+                    [[0.30, 0.24], [0.36, 0.24], [0.36, 0.54], [0.30, 0.54]],
+                ],
+                "watch_zones": [
+                    {
+                        "name": "餐厅圆桌",
+                        "kind": "desk",
+                        "points": [[0.38, 0.42], [0.62, 0.42], [0.62, 0.72], [0.38, 0.72]],
+                    }
+                ],
+            },
+            "5": {
+                "fire_ignore_zones": [
+                    [[0.58, 0.54], [0.67, 0.54], [0.67, 0.69], [0.58, 0.69]],
+                    [[0.46, 0.30], [0.54, 0.30], [0.54, 0.40], [0.46, 0.40]],
+                ],
+                "watch_zones": [
+                    {
+                        "name": "配餐间桌面",
+                        "kind": "desk",
+                        "points": [[0.10, 0.68], [0.26, 0.68], [0.26, 0.96], [0.10, 0.96]],
+                    }
+                ],
+            },
+            "6": {
+                "fire_ignore_zones": [],
+                "watch_zones": [
+                    {
+                        "name": "前台台面",
+                        "kind": "desk",
+                        "points": [[0.56, 0.28], [0.81, 0.28], [0.81, 0.98], [0.56, 0.98]],
+                    }
+                ],
+            },
+            "7": {
+                "fire_ignore_zones": [],
+                "watch_zones": [
+                    {
+                        "name": "开放区工位桌",
+                        "kind": "desk",
+                        "points": [[0.42, 0.42], [0.95, 0.42], [0.95, 0.99], [0.42, 0.99]],
+                    }
+                ],
+            },
+            "8": {
+                "fire_ignore_zones": [
+                    [[0.00, 0.60], [0.35, 0.60], [0.35, 1.00], [0.00, 1.00]],
+                    [[0.00, 0.14], [0.26, 0.14], [0.26, 0.49], [0.00, 0.49]],
+                ],
+                "watch_zones": [],
+            },
+        },
+    }
+
+    @staticmethod
+    def _clean_polygon(poly: Any) -> list[list[float]] | None:
+        if not isinstance(poly, (list, tuple)) or len(poly) < 3:
+            return None
+        pts: list[list[float]] = []
+        for p in poly[:32]:
+            if not isinstance(p, (list, tuple)) or len(p) < 2:
+                return None
+            try:
+                x = float(p[0])
+                y = float(p[1])
+            except (TypeError, ValueError):
+                return None
+            if not (x == x and y == y):  # NaN guard
+                return None
+            pts.append([round(max(0.0, min(1.0, x)), 4), round(max(0.0, min(1.0, y)), 4)])
+        return pts if len(pts) >= 3 else None
+
+    @classmethod
+    def _normalize_channel_zones(cls, raw: Any) -> dict[str, dict[str, Any]]:
+        out = copy.deepcopy(cls.DEFAULT_SAFETY_CONFIG["channel_zones"])
+        if not isinstance(raw, dict):
+            return out
+        for ch_key, entry in raw.items():
+            if not str(ch_key).isdigit():
+                continue
+            key = str(int(ch_key))
+            if not isinstance(entry, dict):
+                continue
+            fire_ignores: list[list[list[float]]] = []
+            for poly in (entry.get("fire_ignore_zones") or [])[:20]:
+                cleaned = cls._clean_polygon(poly)
+                if cleaned:
+                    fire_ignores.append(cleaned)
+            watch_zones: list[dict[str, Any]] = []
+            for z in (entry.get("watch_zones") or [])[:20]:
+                if not isinstance(z, dict):
+                    continue
+                pts = cls._clean_polygon(z.get("points"))
+                if not pts:
+                    continue
+                kind = "trophy" if z.get("kind") == "trophy" else "desk"
+                name = str(z.get("name") or ("奖杯/展架区" if kind == "trophy" else "桌面守护区")).strip()[:40]
+                watch_zones.append({"name": name, "kind": kind, "points": pts})
+            out[key] = {"fire_ignore_zones": fire_ignores, "watch_zones": watch_zones}
+        return out
+
+    def get_safety_config(self) -> dict[str, Any]:
+        cfg = copy.deepcopy(self.DEFAULT_SAFETY_CONFIG)
+        stored = self.get_kv("safety_config")
+        if isinstance(stored, dict):
+            zones_stored = stored.get("channel_zones")
+            for k, v in stored.items():
+                if k == "channel_zones":
+                    continue
+                if k in cfg:
+                    cfg[k] = v
+            if isinstance(zones_stored, dict):
+                merged = copy.deepcopy(cfg["channel_zones"])
+                merged.update(zones_stored)
+                cfg["channel_zones"] = self._normalize_channel_zones(merged)
+        return cfg
+
+    def save_safety_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        cfg = self.get_safety_config()
+        for k, v in patch.items():
+            if k == "channel_zones" and isinstance(v, dict):
+                merged = copy.deepcopy(cfg["channel_zones"])
+                merged.update(v)
+                cfg["channel_zones"] = self._normalize_channel_zones(merged)
+            elif k in cfg:
+                cfg[k] = v
+
+        cfg["enabled"] = bool(cfg.get("enabled", True))
+        raw_chs = cfg.get("channels") or []
+        chs = sorted({int(c) for c in raw_chs if str(c).isdigit() and 1 <= int(c) <= 64})
+        cfg["channels"] = chs
+        cfg["fire_enabled"] = bool(cfg.get("fire_enabled", True))
+        cfg["fire_conf"] = round(max(0.15, min(0.95, float(cfg.get("fire_conf", 0.45)))), 2)
+        cfg["smoke_conf"] = round(max(0.15, min(0.95, float(cfg.get("smoke_conf", 0.42)))), 2)
+        cfg["fire_confirm_frames"] = max(1, min(15, int(cfg.get("fire_confirm_frames", 4))))
+        cfg["fall_enabled"] = bool(cfg.get("fall_enabled", True))
+        cfg["fall_conf"] = round(max(0.15, min(0.95, float(cfg.get("fall_conf", 0.45)))), 2)
+        cfg["fall_confirm_sec"] = round(max(0.5, min(20.0, float(cfg.get("fall_confirm_sec", 3.5)))), 1)
+        cfg["trophy_enabled"] = bool(cfg.get("trophy_enabled", True))
+        cfg["trophy_channel_id"] = max(1, min(64, int(cfg.get("trophy_channel_id", 2))))
+        cfg["trophy_sensitivity"] = round(max(0.1, min(0.95, float(cfg.get("trophy_sensitivity", 0.55)))), 2)
+        cfg["desk_drop_enabled"] = bool(cfg.get("desk_drop_enabled", True))
+        cfg["desk_drop_sensitivity"] = round(max(0.1, min(0.95, float(cfg.get("desk_drop_sensitivity", 0.50)))), 2)
+        cfg["cooldown_sec"] = max(5, min(3600, int(cfg.get("cooldown_sec", 60))))
+        cfg["bark_enabled"] = bool(cfg.get("bark_enabled", True))
+        cfg["bark_server_url"] = str(cfg.get("bark_server_url") or "").strip()
+        cfg["bark_device_key"] = str(cfg.get("bark_device_key") or "").strip()
+        cfg["bark_group"] = str(cfg.get("bark_group") or "").strip()[:40]
+        cfg["bark_ttl"] = max(60, min(86400, int(cfg.get("bark_ttl", 600))))
+        cfg["bark_critical_for_fire_fall"] = bool(cfg.get("bark_critical_for_fire_fall", True))
+        cfg["webhook_enabled"] = bool(cfg.get("webhook_enabled", False))
+        cfg["webhook_url"] = str(cfg.get("webhook_url") or "").strip()
+        cfg["webhook_secret"] = str(cfg.get("webhook_secret") or "").strip()
+        cfg["public_base_url"] = str(cfg.get("public_base_url") or "").strip().rstrip("/")
+        cfg["channel_zones"] = self._normalize_channel_zones(cfg.get("channel_zones"))
+        self.set_kv("safety_config", cfg)
+        return cfg
+
+    @staticmethod
+    def _enrich_safety_alert(row: dict[str, Any]) -> dict[str, Any]:
+        out = dict(row)
+        try:
+            out["bbox"] = json.loads(out.pop("bbox_json", "[]") or "[]")
+        except Exception:
+            out["bbox"] = []
+        try:
+            out["meta"] = json.loads(out.pop("meta_json", "{}") or "{}")
+        except Exception:
+            out["meta"] = {}
+        snap = out.get("snapshot_path") or ""
+        out["snapshot_url"] = f"/api/safety/alerts/{out['id']}/image.jpg" if snap else ""
+        return out
+
+    def insert_safety_alert(
+        self,
+        *,
+        date_str: str,
+        event_time: str,
+        channel_id: int,
+        channel_name: str,
+        alert_type: str,
+        severity: str,
+        title: str,
+        summary: str = "",
+        confidence: float = 0.0,
+        zone_name: str = "",
+        bbox: list[Any] | None = None,
+        meta: dict[str, Any] | None = None,
+        snapshot_path: str = "",
+        status: str = "open",
+        push_status: str = "pending",
+        push_detail: str = "",
+    ) -> dict[str, Any]:
+        now = self._now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO safety_alerts
+                    (date_str, event_time, channel_id, channel_name, alert_type, severity,
+                     title, summary, confidence, zone_name, bbox_json, meta_json,
+                     snapshot_path, status, push_status, push_detail, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    date_str,
+                    event_time,
+                    int(channel_id),
+                    channel_name,
+                    alert_type,
+                    severity,
+                    title,
+                    summary,
+                    round(float(confidence), 3),
+                    zone_name,
+                    json.dumps(bbox or [], ensure_ascii=False),
+                    json.dumps(meta or {}, ensure_ascii=False),
+                    snapshot_path,
+                    status,
+                    push_status,
+                    push_detail,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            aid = int(cur.lastrowid)
+            row = self._conn.execute("SELECT * FROM safety_alerts WHERE id = ?", (aid,)).fetchone()
+        return self._enrich_safety_alert(dict(row))
+
+    def get_safety_alert(self, alert_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM safety_alerts WHERE id = ?", (alert_id,)).fetchone()
+        return self._enrich_safety_alert(dict(row)) if row else None
+
+    def update_safety_alert_push(
+        self, alert_id: int, push_status: str, push_detail: str
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE safety_alerts SET push_status = ?, push_detail = ? WHERE id = ?",
+                (push_status, push_detail[:500], alert_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM safety_alerts WHERE id = ?", (alert_id,)).fetchone()
+        return self._enrich_safety_alert(dict(row)) if row else None
+
+    def update_safety_alert_status(self, alert_id: int, status: str) -> dict[str, Any] | None:
+        if status not in ("open", "acknowledged", "false_positive"):
+            raise ValueError("status must be open, acknowledged, or false_positive")
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE safety_alerts SET status = ? WHERE id = ?",
+                (status, alert_id),
+            )
+            if cur.rowcount == 0:
+                return None
+            self._conn.commit()
+            row = self._conn.execute("SELECT * FROM safety_alerts WHERE id = ?", (alert_id,)).fetchone()
+        return self._enrich_safety_alert(dict(row)) if row else None
+
+    def delete_safety_alert(self, alert_id: int) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT snapshot_path FROM safety_alerts WHERE id = ?", (alert_id,)
+            ).fetchone()
+            if not row:
+                return None
+            snap = row["snapshot_path"] or ""
+            self._conn.execute("DELETE FROM safety_alerts WHERE id = ?", (alert_id,))
+            self._conn.commit()
+        return snap
+
+    def list_safety_alerts(
+        self,
+        *,
+        date_str: str | None = None,
+        channel_id: int | None = None,
+        alert_type: str | None = None,
+        status: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM safety_alerts WHERE 1=1"
+        params: list[Any] = []
+        if date_str:
+            sql += " AND date_str = ?"
+            params.append(date_str)
+        if channel_id is not None:
+            sql += " AND channel_id = ?"
+            params.append(int(channel_id))
+        if alert_type:
+            sql += " AND alert_type = ?"
+            params.append(alert_type)
+        if status:
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY event_time DESC, id DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [self._enrich_safety_alert(dict(r)) for r in rows]
+
+    def count_safety_alerts(self, date_str: str, *, only_open: bool = False) -> int:
+        sql = "SELECT COUNT(*) AS cnt FROM safety_alerts WHERE date_str = ?"
+        params: list[Any] = [date_str]
+        if only_open:
+            sql += " AND status = 'open'"
+        with self._lock:
+            row = self._conn.execute(sql, params).fetchone()
+        return int(row["cnt"]) if row else 0
 
     # ------------------------------------------------------------------
     # Persons, Embeddings, Door Events, and Zone Sightings

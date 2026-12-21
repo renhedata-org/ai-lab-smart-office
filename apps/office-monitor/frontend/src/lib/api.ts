@@ -160,10 +160,120 @@ export interface SystemHealth {
   asr_loaded: boolean;
   face_loaded?: boolean;
   reid_loaded?: boolean;
+  fire_loaded?: boolean;
+  pose_loaded?: boolean;
   /** "cuda" | "cpu" | "mixed" */
   inference_provider?: string;
   ffmpeg_nvdec?: boolean;
   ffmpeg_nvenc?: boolean;
+}
+
+export type SafetyAlertType =
+  | "fire"
+  | "smoke"
+  | "person_fall"
+  | "trophy_drop"
+  | "desk_drop"
+  | "test";
+
+export type SafetyAlertStatus = "open" | "acknowledged" | "false_positive";
+
+export interface SafetyAlertItem {
+  id: number;
+  date_str: string;
+  event_time: string;
+  channel_id: number;
+  channel_name: string;
+  alert_type: SafetyAlertType | string;
+  severity: "critical" | "warning" | "info" | string;
+  title: string;
+  summary: string;
+  confidence: number;
+  zone_name: string;
+  bbox: Array<{ x1: number; y1: number; x2: number; y2: number }>;
+  meta: Record<string, unknown>;
+  snapshot_path: string;
+  snapshot_url: string;
+  status: SafetyAlertStatus | string;
+  push_status: "pending" | "sent" | "failed" | "skipped" | string;
+  push_detail: string;
+  created_at: string;
+}
+
+export interface SafetyWatchZone {
+  name: string;
+  kind: "trophy" | "desk";
+  points: IgnoreZone;
+}
+
+export interface SafetyChannelZones {
+  fire_ignore_zones: IgnoreZone[];
+  watch_zones: SafetyWatchZone[];
+}
+
+export interface SafetyEnvDefaults {
+  bark_server_url: string;
+  bark_device_key_set: boolean;
+  bark_group: string;
+  bark_ttl: number;
+  webhook_url_set: boolean;
+  public_base_url: string;
+}
+
+export interface SafetyConfig {
+  enabled: boolean;
+  channels: number[];
+  fire_enabled: boolean;
+  fire_conf: number;
+  smoke_conf: number;
+  fire_confirm_frames: number;
+  fall_enabled: boolean;
+  fall_conf: number;
+  fall_confirm_sec: number;
+  trophy_enabled: boolean;
+  trophy_channel_id: number;
+  trophy_sensitivity: number;
+  desk_drop_enabled: boolean;
+  desk_drop_sensitivity: number;
+  cooldown_sec: number;
+  bark_enabled: boolean;
+  bark_server_url: string;
+  bark_device_key: string;
+  bark_group: string;
+  bark_ttl: number;
+  bark_critical_for_fire_fall: boolean;
+  webhook_enabled: boolean;
+  webhook_url: string;
+  webhook_secret: string;
+  public_base_url: string;
+  channel_zones: Record<string, SafetyChannelZones>;
+  env_defaults?: SafetyEnvDefaults;
+}
+
+export interface SafetyWorkerStatus {
+  enabled: boolean;
+  configured_channels: number[];
+  running_channels: number;
+  fire_loaded: boolean;
+  fire_model: string;
+  pose_loaded: boolean;
+  pose_model: string;
+  channels: Record<string, { state: string; last_frame_at: string; last_error: string }>;
+}
+
+export interface SafetyOverviewResponse {
+  date: string;
+  today_total: number;
+  today_open: number;
+  alerts: SafetyAlertItem[];
+  config: SafetyConfig;
+  status: SafetyWorkerStatus;
+}
+
+export interface SafetyTestNotifyResult {
+  ok: boolean;
+  bark: { attempted: boolean; ok: boolean; detail: string };
+  webhook: { attempted: boolean; ok: boolean; detail: string };
 }
 
 export interface PersonItem {
@@ -290,6 +400,9 @@ export interface DashboardData {
   in_office_persons?: PersonItem[];
   zone_presence?: Record<string, Array<{ person_id: number; name: string; seen_at: string; avatar_url: string }>>;
   door_status?: DoorStatus;
+  safety_status?: SafetyWorkerStatus;
+  safety_today_alerts?: number;
+  safety_open_alerts?: number;
   counted_channels: number;
   audio_active_channels: number;
   peak_count: number;
@@ -537,5 +650,44 @@ export const api = {
     requestJson<{ running: boolean; text: string; events_added: number }>("/api/people/backfill", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  safetyOverview: (params: {
+    date?: string;
+    channel_id?: number | string;
+    alert_type?: string;
+    status?: string;
+    limit?: number;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.date) qs.set("date", params.date);
+    if (params.channel_id) qs.set("channel_id", String(params.channel_id));
+    if (params.alert_type) qs.set("alert_type", params.alert_type);
+    if (params.status) qs.set("status", params.status);
+    if (params.limit) qs.set("limit", String(params.limit));
+    return requestJson<SafetyOverviewResponse>(`/api/safety/overview?${qs.toString()}`);
+  },
+  getSafetyConfig: () => requestJson<SafetyConfig>("/api/safety/config"),
+  saveSafetyConfig: (cfg: Partial<SafetyConfig>) =>
+    requestJson<SafetyConfig>("/api/safety/config", {
+      method: "PUT",
+      body: JSON.stringify(cfg),
+    }),
+  testSafetyNotify: (payload: Partial<SafetyConfig>) =>
+    requestJson<SafetyTestNotifyResult>("/api/safety/test-notify", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  resetSafetyBaseline: (channelId: number) =>
+    requestJson<{ ok: boolean; channel_id: number }>(`/api/safety/reset-baseline/${channelId}`, {
+      method: "POST",
+    }),
+  patchSafetyAlert: (alertId: number, status: SafetyAlertStatus) =>
+    requestJson<SafetyAlertItem>(`/api/safety/alerts/${alertId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    }),
+  deleteSafetyAlert: (alertId: number) =>
+    requestJson<{ deleted: boolean }>(`/api/safety/alerts/${alertId}`, {
+      method: "DELETE",
     }),
 };
