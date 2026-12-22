@@ -318,7 +318,8 @@ class TestSafetyDatabase(unittest.TestCase):
         zones = cfg["channel_zones"]
         checks = {
             "3": [(0.406, 0.353), (0.540, 0.729), (0.484, 0.852)],
-            "6": [(0.587, 0.578)],
+            # The last three are where the 3D printer's head was seen starting to "fall"
+            "6": [(0.587, 0.578), (0.646, 0.632), (0.652, 0.641), (0.646, 0.649)],
             "7": [(0.792, 0.909), (0.479, 0.885)],
         }
         for ch, pts in checks.items():
@@ -326,7 +327,8 @@ class TestSafetyDatabase(unittest.TestCase):
             self.assertTrue(desk_polys)
             for x, y in pts:
                 for poly in desk_polys:
-                    self.assertFalse(point_in_polygon(x, y, poly), f"D{ch} FP ({x}, {y}) should be outside desk ROI")
+                    for edge_y in (y, y - DeskDropWatcher.EDGE_MARGIN):
+                        self.assertFalse(point_in_polygon(x, edge_y, poly), f"D{ch} FP ({x}, {y}) should be outside desk ROI")
 
     def test_safety_alerts_crud_and_prune(self) -> None:
         old_dir = self.tmp / "recordings" / "2020-01-01"

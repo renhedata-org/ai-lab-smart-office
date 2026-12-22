@@ -1217,7 +1217,17 @@ class Database:
                     {
                         "name": "前台台面",
                         "kind": "desk",
-                        "points": [[0.73, 0.29], [0.80, 0.29], [0.74, 0.98], [0.59, 0.98], [0.64, 0.60]],
+                        # Notched around the 3D printer, whose moving head looks like a falling object
+                        "points": [
+                            [0.73, 0.29],
+                            [0.80, 0.29],
+                            [0.74, 0.98],
+                            [0.59, 0.98],
+                            [0.614, 0.80],
+                            [0.715, 0.80],
+                            [0.715, 0.56],
+                            [0.652, 0.56],
+                        ],
                     }
                 ],
             },
