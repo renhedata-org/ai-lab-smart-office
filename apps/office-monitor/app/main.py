@@ -805,7 +805,7 @@ def list_transcripts(
     date: str | None = Query(default=None),
     channel_id: int | None = Query(default=None),
     q: str | None = Query(default=None),
-    limit: int = Query(default=400, ge=1, le=2000),
+    limit: int = Query(default=400, ge=1, le=10000),
     _: str = Depends(require_auth),
 ) -> dict[str, Any]:
     db: Database = request.app.state.db
@@ -1386,6 +1386,18 @@ def reset_safety_baseline_endpoint(
     _validate_channel_id(channel_id, request.app.state.settings)
     request.app.state.safety_worker.reset_baseline(channel_id)
     return {"ok": True, "channel_id": channel_id}
+
+
+@app.get("/api/safety/alerts/{alert_id}")
+def get_safety_alert_endpoint(
+    alert_id: int,
+    request: Request,
+    _: str = Depends(require_auth),
+) -> dict[str, Any]:
+    alert = request.app.state.db.get_safety_alert(alert_id)
+    if not alert:
+        raise HTTPException(status_code=404, detail="未找到该条预警记录")
+    return alert
 
 
 @app.patch("/api/safety/alerts/{alert_id}")

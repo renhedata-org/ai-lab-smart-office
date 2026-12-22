@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import math
 import threading
@@ -97,43 +96,40 @@ def analyze_pose_fall(det: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _normalize_fire_label(raw: str) -> str:
-    low = str(raw or "").strip().lower()
-    if "smoke" in low or "烟" in low:
-        return "smoke"
-    if "fire" in low or "flame" in low or "火" in low:
-        return "fire"
-    return low or "fire"
+# Identifies the detectors that saved thresholds were tuned for; change it whenever a threshold changes meaning
+DETECTOR_VERSION = "2026-12-22"
 
 
 class FireSmokeDetector:
-    """Thread-safe ONNX detector for fire and smoke (output [1, 4 + C, N])."""
+    """Thread-safe YOLOX-tiny fire/smoke detector (raw grid output ``[1, 3549, 7]``)."""
 
-    def __init__(self, models_dir: Path, imgsz: int = 640) -> None:
+    MODEL_FILE = "fire_smoke_yolox_tiny.onnx"
+    INPUT_SIZE = 416
+    STRIDES = (8, 16, 32)
+    CLASSES = ("fire", "smoke")
+    # First-pass scores are low for small flames; candidates are scored again on a zoomed-in crop
+    CANDIDATE_CONF = {"fire": 0.10, "smoke": 0.20}
+    MAX_CANDIDATES = 4
+    ZOOM = 2.5
+    MIN_CROP_PX = 160
+    # Mean gray change inside the box over ~2 s. On office footage boxes on static scenery stay
+    # below 2.1 (p90) while real fire and smoke stay above 5.4 (p10)
+    MIN_CHANGE = 4.0
+
+    def __init__(self, models_dir: Path) -> None:
         self.models_dir = models_dir
-        self.imgsz = imgsz
         self._lock = threading.Lock()
         self._session = None
         self._input_name = ""
-        self.classes: dict[int, str] = {0: "smoke", 1: "fire"}
+        self._grid = None
+        self._stride = None
         self.loaded = False
         self.model_path_used = ""
         self.load_error = ""
         self._load_model()
 
-    def _load_classes(self) -> dict[int, str]:
-        meta_path = self.models_dir / "fire_smoke_classes.json"
-        if meta_path.exists():
-            try:
-                raw = json.loads(meta_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict):
-                    return {int(k): _normalize_fire_label(v) for k, v in raw.items()}
-            except Exception as exc:
-                logger.warning("Failed to parse %s: %s", meta_path.name, exc)
-        return {0: "smoke", 1: "fire"}
-
     def _load_model(self) -> None:
-        target = self.models_dir / "fire_smoke.onnx"
+        target = self.models_dir / self.MODEL_FILE
         if not target.exists():
             self.load_error = f"Fire/smoke model not found: {target}"
             logger.warning("%s; fire/smoke detection disabled", self.load_error)
@@ -143,27 +139,64 @@ class FireSmokeDetector:
 
             from .onnx_session import create_session
 
-            self.classes = self._load_classes()
+            grids, strides = [], []
+            for s in self.STRIDES:
+                n = self.INPUT_SIZE // s
+                xv, yv = np.meshgrid(np.arange(n), np.arange(n))
+                grids.append(np.stack((xv, yv), axis=2).reshape(-1, 2))
+                strides.append(np.full((n * n, 1), s))
+            self._grid = np.concatenate(grids).astype(np.float32)
+            self._stride = np.concatenate(strides).astype(np.float32)
             self._session = create_session(target, cpu_threads=2)
             self._input_name = self._session.get_inputs()[0].name
             self.loaded = True
-            self.detect_bgr(np.zeros((320, 320, 3), dtype=np.uint8), imgsz=320)
+            self.detect_bgr(np.zeros((320, 320, 3), dtype=np.uint8), fire_conf=0.5, smoke_conf=0.5)
             self.model_path_used = target.name
-            logger.info("Loaded Fire/Smoke detector %s classes=%s", target.name, self.classes)
+            logger.info("Loaded Fire/Smoke detector %s", target.name)
         except Exception as exc:
             self.loaded = False
             self._session = None
             self.load_error = str(exc)
             logger.exception("Failed to load Fire/Smoke model: %s", exc)
 
-    def detect_bgr(
-        self,
-        img,
-        *,
-        fire_conf: float = 0.45,
-        smoke_conf: float = 0.42,
-        imgsz: int | None = None,
+    def detect_changing(
+        self, img, change, *, fire_conf: float, smoke_conf: float, person_boxes: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
+        """Detect fire/smoke whose pixels are changing; ``conf`` averages the full-frame and zoomed scores.
+
+        ``change`` is the per-pixel absolute gray difference to a frame ~2 s earlier, same size as ``img``.
+        Flames and smoke never hold still; the glossy floor or orange bag that fools the detector does.
+        Movement of ``person_boxes`` does not count as smoke, but it does count as fire: people can burn.
+        """
+        height, width = img.shape[:2]
+        limits = {"fire": float(fire_conf), "smoke": float(smoke_conf)}
+        change_without_people = change.copy()
+        for pb in person_boxes:
+            change_without_people[
+                int(pb["y1"] * height) : int(pb["y2"] * height) + 1, int(pb["x1"] * width) : int(pb["x2"] * width) + 1
+            ] = 0
+        candidates = self.detect_bgr(
+            img, fire_conf=self.CANDIDATE_CONF["fire"], smoke_conf=self.CANDIDATE_CONF["smoke"]
+        )
+        out: list[dict[str, Any]] = []
+        for det in candidates[: self.MAX_CANDIDATES]:
+            x1, y1 = int(det["x1"] * width), int(det["y1"] * height)
+            x2, y2 = max(x1 + 1, int(det["x2"] * width)), max(y1 + 1, int(det["y2"] * height))
+            source = change_without_people if det["label"] == "smoke" else change
+            box_change = float(source[y1:y2, x1:x2].mean())
+            if box_change < self.MIN_CHANGE:
+                continue
+            side = int(min(height, width, max(self.MIN_CROP_PX, self.ZOOM * max(x2 - x1, y2 - y1))))
+            left = min(max(0, (x1 + x2 - side) // 2), width - side)
+            top = min(max(0, (y1 + y2 - side) // 2), height - side)
+            zoomed = self.detect_bgr(img[top : top + side, left : left + side], fire_conf=0.05, smoke_conf=0.05)
+            zoom_conf = max((z["conf"] for z in zoomed if z["label"] == det["label"]), default=0.0)
+            conf = (det["conf"] + zoom_conf) / 2
+            if conf >= limits[det["label"]]:
+                out.append({**det, "conf": round(conf, 3), "change": round(box_change, 1)})
+        return out
+
+    def detect_bgr(self, img, *, fire_conf: float, smoke_conf: float) -> list[dict[str, Any]]:
         if not self.loaded or self._session is None:
             return []
         if img is None or img.size == 0:
@@ -172,59 +205,42 @@ class FireSmokeDetector:
         import cv2
         import numpy as np
 
-        from .vision import _NMS_IOU, _STRIDE, _letterbox
+        from .vision import _NMS_IOU, _PAD_VALUE
 
         height, width = img.shape[:2]
-        use_imgsz = self.imgsz if imgsz is None else int(imgsz)
-        use_imgsz = max(_STRIDE, (use_imgsz // _STRIDE) * _STRIDE)
-        padded, scale, pad_left, pad_top = _letterbox(img, use_imgsz)
-        blob = cv2.cvtColor(padded, cv2.COLOR_BGR2RGB).astype(np.float32)
-        blob *= 1.0 / 255.0
-        blob = np.ascontiguousarray(blob.transpose(2, 0, 1)[None])
+        scale = min(self.INPUT_SIZE / height, self.INPUT_SIZE / width)
+        # The model expects BGR 0-255 with the picture in the top-left corner
+        resized = cv2.resize(img, (int(width * scale), int(height * scale)), interpolation=cv2.INTER_LINEAR)
+        padded = np.full((self.INPUT_SIZE, self.INPUT_SIZE, 3), _PAD_VALUE, dtype=np.uint8)
+        padded[: resized.shape[0], : resized.shape[1]] = resized
+        blob = np.ascontiguousarray(padded.transpose(2, 0, 1)[None], dtype=np.float32)
 
         with self._lock:
-            raw = self._session.run(None, {self._input_name: blob})[0]
+            preds = self._session.run(None, {self._input_name: blob})[0][0]
 
-        preds = raw[0]
-        if preds.ndim != 2 or preds.shape[0] < 5:
-            return []
-        num_classes = preds.shape[0] - 4
+        scores = preds[:, 4:5] * preds[:, 5:]
         out: list[dict[str, Any]] = []
-
-        for cls_idx in range(num_classes):
-            label = self.classes.get(cls_idx, "fire" if cls_idx == 1 else "smoke")
+        for cls_idx, label in enumerate(self.CLASSES):
             thresh = float(smoke_conf if label == "smoke" else fire_conf)
-            scores = preds[4 + cls_idx]
-            keep = scores >= thresh
+            keep = scores[:, cls_idx] >= thresh
             if not np.any(keep):
                 continue
-            cx, cy, bw, bh = preds[0, keep], preds[1, keep], preds[2, keep], preds[3, keep]
-            sel_scores = scores[keep]
-            x1 = cx - bw * 0.5
-            y1 = cy - bh * 0.5
-            rects = np.stack([x1, y1, bw, bh], axis=1)
+            center = (preds[keep, :2] + self._grid[keep]) * self._stride[keep] / scale
+            size = np.exp(preds[keep, 2:4]) * self._stride[keep] / scale
+            sel_scores = scores[keep, cls_idx]
+            rects = np.concatenate([center - size * 0.5, size], axis=1)
             idxs = cv2.dnn.NMSBoxes(rects.tolist(), sel_scores.tolist(), thresh, _NMS_IOU)
             for i in np.asarray(idxs, dtype=np.int64).reshape(-1):
-                bx1 = (float(x1[i]) - pad_left) / scale
-                by1 = (float(y1[i]) - pad_top) / scale
-                bx2 = bx1 + float(bw[i]) / scale
-                by2 = by1 + float(bh[i]) / scale
-                nx1 = round(max(0.0, min(1.0, bx1 / width)), 4)
-                ny1 = round(max(0.0, min(1.0, by1 / height)), 4)
-                nx2 = round(max(0.0, min(1.0, bx2 / width)), 4)
-                ny2 = round(max(0.0, min(1.0, by2 / height)), 4)
-                if nx2 <= nx1 or ny2 <= ny1:
+                x, y, bw, bh = (float(v) for v in rects[i])
+                box = {
+                    "x1": round(max(0.0, min(1.0, x / width)), 4),
+                    "y1": round(max(0.0, min(1.0, y / height)), 4),
+                    "x2": round(max(0.0, min(1.0, (x + bw) / width)), 4),
+                    "y2": round(max(0.0, min(1.0, (y + bh) / height)), 4),
+                }
+                if box["x2"] <= box["x1"] or box["y2"] <= box["y1"]:
                     continue
-                out.append(
-                    {
-                        "x1": nx1,
-                        "y1": ny1,
-                        "x2": nx2,
-                        "y2": ny2,
-                        "conf": round(float(sel_scores[i]), 3),
-                        "label": label,
-                    }
-                )
+                out.append({**box, "conf": round(float(sel_scores[i]), 3), "label": label})
         out.sort(key=lambda b: b["conf"], reverse=True)
         return out
 

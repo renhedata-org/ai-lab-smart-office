@@ -29,6 +29,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/motion/select";
+import { Switch } from "@/components/motion/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/motion/tabs";
 import { AudioClipPlayer } from "@/components/office/audio-clip-player";
 import {
@@ -39,12 +40,15 @@ import {
   type SummaryItem,
   type TranscriptItem,
 } from "@/lib/api";
+import { cn } from "@/lib/utils";
 
 interface ConversationsPanelProps {
   date: string;
   channels: ChannelItem[];
   summary: SummaryItem | null;
   transcripts: TranscriptItem[];
+  /** All transcripts of the day; `transcripts` holds only the latest ones. */
+  transcriptCount: number;
   onSummaryUpdated: (summary: SummaryItem) => void;
   onReload?: () => Promise<void>;
   onJumpToVideo?: (channelId: number, isoTime: string) => void;
@@ -58,7 +62,30 @@ interface TranscriptSession {
   start_time: string;
   end_time: string;
   turns: TranscriptItem[];
-  persons: Array<{ person_id: number; name: string; avatar_url: string }>;
+  persons: NonNullable<TranscriptItem["present_persons"]>;
+}
+
+/** Below this agreement with the second recognizer the text is likely misheard. */
+const DOUBTFUL_CONFIDENCE = 0.3;
+const FULL_DAY_LIMIT = 10000;
+
+function isDoubtful(item: TranscriptItem): boolean {
+  return item.confidence !== null && item.confidence < DOUBTFUL_CONFIDENCE;
+}
+
+function DoubtfulBadge({ item }: { item: TranscriptItem }) {
+  if (!isDoubtful(item)) return null;
+  return (
+    <AnimatedBadge
+      status="neutral"
+      size="sm"
+      showIcon={false}
+      title={`两个识别模型的结果只有 ${Math.round((item.confidence ?? 0) * 100)}% 一致，请以原声为准`}
+      className="ml-1.5 align-middle"
+    >
+      存疑
+    </AnimatedBadge>
+  );
 }
 
 function parseEpochMs(iso?: string): number {
@@ -112,13 +139,15 @@ function groupTranscriptSessions(items: TranscriptItem[]): TranscriptSession[] {
 
 const VISIBLE_PERSONS = 3;
 
-/** First few speaker badges; the rest fold into a "+N" toggle. */
-function PersonBadges({ persons }: { persons: Array<{ person_id: number; name: string }> }) {
+/** First few named people; the rest and unnamed visitors fold into a "+N" toggle. */
+function PersonBadges({ persons }: { persons: TranscriptSession["persons"] }) {
   const [expanded, setExpanded] = useState(false);
   if (persons.length === 0) return null;
-  const overflow = persons.length > VISIBLE_PERSONS;
-  const visible = expanded || !overflow ? persons : persons.slice(0, VISIBLE_PERSONS);
-  const hiddenNames = persons.slice(VISIBLE_PERSONS).map((pp) => pp.name).join("、");
+  const named = persons.filter((pp) => pp.is_known).slice(0, VISIBLE_PERSONS);
+  const hidden = persons.filter((pp) => !named.includes(pp));
+  const overflow = hidden.length > 0;
+  const visible = expanded ? [...named, ...hidden] : named;
+  const hiddenNames = hidden.map((pp) => pp.name).join("、");
 
   return (
     <>
@@ -134,11 +163,11 @@ function PersonBadges({ persons }: { persons: Array<{ person_id: number; name: s
           size="sm"
           aria-expanded={expanded}
           title={expanded ? "收起人物" : hiddenNames}
-          aria-label={expanded ? "收起人物" : `展开其余 ${persons.length - VISIBLE_PERSONS} 位人物`}
+          aria-label={expanded ? "收起人物" : `展开其余 ${hidden.length} 位人物`}
           onClick={() => setExpanded((v) => !v)}
           className="h-6 px-2 text-[11px] tabular-nums"
         >
-          {expanded ? "收起" : `+${persons.length - VISIBLE_PERSONS}`}
+          {expanded ? "收起" : named.length ? `+${hidden.length}` : `${hidden.length} 位在场`}
         </Button>
       )}
     </>
@@ -170,6 +199,7 @@ export function ConversationsPanel({
   channels,
   summary,
   transcripts,
+  transcriptCount,
   onSummaryUpdated,
   onReload,
   onJumpToVideo,
@@ -183,8 +213,14 @@ export function ConversationsPanel({
   const [viewMode, setViewMode] = useState<"sessions" | "raw">("sessions");
   const [expandedAudioId, setExpandedAudioId] = useState<number | null>(null);
   const [cleaning, setCleaning] = useState(false);
+  const [hideDoubtful, setHideDoubtful] = useState(false);
 
-  const displayedTranscripts = filteredItems ?? transcripts;
+  const loadedTranscripts = filteredItems ?? transcripts;
+  const doubtfulCount = useMemo(() => loadedTranscripts.filter(isDoubtful).length, [loadedTranscripts]);
+  const displayedTranscripts = useMemo(
+    () => (hideDoubtful ? loadedTranscripts.filter((t) => !isDoubtful(t)) : loadedTranscripts),
+    [hideDoubtful, loadedTranscripts],
+  );
   const sessions = useMemo(
     () => groupTranscriptSessions(displayedTranscripts),
     [displayedTranscripts],
@@ -218,10 +254,20 @@ export function ConversationsPanel({
         date,
         channel_id: chVal === "all" ? undefined : chVal,
         q: kwVal || undefined,
+        limit: FULL_DAY_LIMIT,
       });
       setFilteredItems(res.items);
     } catch (err) {
       onToast(err instanceof Error ? err.message : "筛选失败", "error");
+    }
+  };
+
+  const handleLoadFullDay = async () => {
+    try {
+      const res = await api.transcripts({ date, limit: FULL_DAY_LIMIT });
+      setFilteredItems(res.items);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "加载失败", "error");
     }
   };
 
@@ -523,6 +569,32 @@ export function ConversationsPanel({
             </div>
           </div>
 
+          {(doubtfulCount > 0 || (!filteredItems && transcriptCount > transcripts.length)) && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+              {!filteredItems && transcriptCount > transcripts.length ? (
+                <span className="flex items-center gap-1 tabular-nums">
+                  最近 {transcripts.length} 条，全天共 {transcriptCount} 条
+                  <Button type="button" variant="ghost" size="sm" onClick={handleLoadFullDay} className="h-7 px-2 text-xs">
+                    加载全天
+                  </Button>
+                </span>
+              ) : (
+                <span />
+              )}
+              {doubtfulCount > 0 && (
+                <label className="flex items-center gap-1.5 tabular-nums">
+                  <Switch
+                    checked={hideDoubtful}
+                    onCheckedChange={setHideDoubtful}
+                    ariaLabel="隐藏存疑转写"
+                    className="origin-right scale-75"
+                  />
+                  隐藏 {doubtfulCount} 条存疑
+                </label>
+              )}
+            </div>
+          )}
+
           <div className="max-h-[640px] space-y-2.5 overflow-y-auto pr-1">
             {displayedTranscripts.length === 0 ? (
               <EmptyState
@@ -575,8 +647,14 @@ export function ConversationsPanel({
                           >
                             {formatTimeShort(turn.start_time)}
                           </time>
-                          <p className="py-0.5 text-sm leading-6 break-words text-foreground">
+                          <p
+                            className={cn(
+                              "py-0.5 text-sm leading-6 break-words",
+                              isDoubtful(turn) ? "text-muted-foreground" : "text-foreground",
+                            )}
+                          >
                             {turn.text}
+                            <DoubtfulBadge item={turn} />
                           </p>
                           <div className="flex items-center gap-0.5">
                             {hasClip && (
@@ -644,7 +722,15 @@ export function ConversationsPanel({
                     </div>
                   </header>
 
-                  <p className="text-sm leading-relaxed break-words text-foreground">{item.text}</p>
+                  <p
+                    className={cn(
+                      "text-sm leading-relaxed break-words",
+                      isDoubtful(item) ? "text-muted-foreground" : "text-foreground",
+                    )}
+                  >
+                    {item.text}
+                    <DoubtfulBadge item={item} />
+                  </p>
 
                   {item.has_audio && item.audio_url && (
                     <AudioClipPlayer

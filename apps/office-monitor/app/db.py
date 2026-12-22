@@ -7,9 +7,12 @@ import json
 import shutil
 import sqlite3
 import threading
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+from .safety_models import DETECTOR_VERSION
 
 # Face (ArcFace w600k_r50) + body (YoutuReID) embedding pair; vectors and thresholds from other pairs are not comparable.
 EMBEDDING_MODEL_VERSION = "w600k_r50+youtu_reid_2021nov"
@@ -225,6 +228,9 @@ class Database:
                 self._conn.execute(
                     "ALTER TABLE transcripts ADD COLUMN audio_path TEXT NOT NULL DEFAULT ''"
                 )
+            if "confidence" not in _columns("transcripts"):
+                # NULL: transcribed without a second recognizer to compare against
+                self._conn.execute("ALTER TABLE transcripts ADD COLUMN confidence REAL")
             channel_cols = _columns("channels")
             if "ignore_zones_json" not in channel_cols:
                 self._conn.execute(
@@ -444,6 +450,7 @@ class Database:
         source: str,
         audio_rms: float,
         audio_path: str = "",
+        confidence: float | None = None,
     ) -> dict[str, Any] | None:
         """Insert a transcript segment unless it duplicates a same-channel row or an open-office peer.
 
@@ -542,8 +549,8 @@ class Database:
                 """
                 INSERT INTO transcripts
                     (channel_id, channel_name, date_str, start_time, end_time,
-                     duration_sec, text, source, audio_rms, audio_path, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     duration_sec, text, source, audio_rms, audio_path, confidence, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     channel_id,
@@ -556,6 +563,7 @@ class Database:
                     source,
                     round(audio_rms, 5),
                     audio_path,
+                    confidence,
                     now,
                 ),
             )
@@ -574,6 +582,7 @@ class Database:
                 "source": source,
                 "audio_rms": round(audio_rms, 5),
                 "audio_path": audio_path,
+                "confidence": confidence,
                 "created_at": now,
             }
         )
@@ -582,7 +591,7 @@ class Database:
         with self._lock:
             row = self._conn.execute(
                 "SELECT id, channel_id, channel_name, date_str, start_time, end_time, "
-                "duration_sec, text, source, audio_rms, audio_path, created_at "
+                "duration_sec, text, source, audio_rms, audio_path, confidence, created_at "
                 "FROM transcripts WHERE id = ?",
                 (transcript_id,),
             ).fetchone()
@@ -598,7 +607,7 @@ class Database:
     ) -> list[dict[str, Any]]:
         sql = (
             "SELECT id, channel_id, channel_name, date_str, start_time, end_time, "
-            "duration_sec, text, source, audio_rms, audio_path, created_at "
+            "duration_sec, text, source, audio_rms, audio_path, confidence, created_at "
             "FROM transcripts WHERE date_str = ?"
         )
         params: list[Any] = [date_str]
@@ -619,19 +628,18 @@ class Database:
         date_str: str,
         *,
         channel_id: int | None = None,
-        limit: int = 1200,
     ) -> list[dict[str, Any]]:
+        """Every transcript of the day, oldest first."""
         sql = (
             "SELECT id, channel_id, channel_name, date_str, start_time, end_time, "
-            "duration_sec, text, source, audio_rms, audio_path, created_at "
+            "duration_sec, text, source, audio_rms, audio_path, confidence, created_at "
             "FROM transcripts WHERE date_str = ?"
         )
         params: list[Any] = [date_str]
         if channel_id is not None:
             sql += " AND channel_id = ?"
             params.append(channel_id)
-        sql += " ORDER BY start_time ASC, id ASC LIMIT ?"
-        params.append(limit)
+        sql += " ORDER BY start_time ASC, id ASC"
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [self._enrich_transcript(dict(r)) for r in rows]
@@ -660,7 +668,7 @@ class Database:
         """Remove hallucination loops and weaker overlapping open-office echoes for a date."""
         from .asr import clean_asr_text
 
-        rows = self.list_transcripts_chronological(date_str, limit=5000)
+        rows = self.list_transcripts_chronological(date_str)
         drop_ids: set[int] = set()
         drop_paths: list[str] = []
         hallucination_count = 0
@@ -1129,10 +1137,11 @@ class Database:
     DEFAULT_SAFETY_CONFIG: dict[str, Any] = {
         "enabled": True,
         "channels": [1, 2, 3, 4, 5, 6, 7, 8],
+        "detector_version": DETECTOR_VERSION,
         "fire_enabled": True,
-        "fire_conf": 0.45,
-        "smoke_conf": 0.42,
-        "fire_confirm_frames": 4,
+        "fire_conf": 0.35,
+        "smoke_conf": 0.50,
+        "fire_confirm_frames": 3,
         "fall_enabled": True,
         "fall_conf": 0.45,
         "fall_confirm_sec": 3.5,
@@ -1284,8 +1293,18 @@ class Database:
         stored = self.get_kv("safety_config")
         if isinstance(stored, dict):
             zones_stored = stored.get("channel_zones")
+            # Thresholds tuned for older detectors mean something else now, so they fall back to defaults
+            skip = {"channel_zones", "detector_version"}
+            if stored.get("detector_version") != DETECTOR_VERSION:
+                skip |= {
+                    "fire_conf",
+                    "smoke_conf",
+                    "fire_confirm_frames",
+                    "trophy_sensitivity",
+                    "desk_drop_sensitivity",
+                }
             for k, v in stored.items():
-                if k == "channel_zones":
+                if k in skip:
                     continue
                 if k in cfg:
                     cfg[k] = v
@@ -1310,9 +1329,9 @@ class Database:
         chs = sorted({int(c) for c in raw_chs if str(c).isdigit() and 1 <= int(c) <= 64})
         cfg["channels"] = chs
         cfg["fire_enabled"] = bool(cfg.get("fire_enabled", True))
-        cfg["fire_conf"] = round(max(0.15, min(0.95, float(cfg.get("fire_conf", 0.45)))), 2)
-        cfg["smoke_conf"] = round(max(0.15, min(0.95, float(cfg.get("smoke_conf", 0.42)))), 2)
-        cfg["fire_confirm_frames"] = max(1, min(15, int(cfg.get("fire_confirm_frames", 4))))
+        cfg["fire_conf"] = round(max(0.15, min(0.95, float(cfg.get("fire_conf", 0.35)))), 2)
+        cfg["smoke_conf"] = round(max(0.15, min(0.95, float(cfg.get("smoke_conf", 0.50)))), 2)
+        cfg["fire_confirm_frames"] = max(1, min(15, int(cfg.get("fire_confirm_frames", 3))))
         cfg["fall_enabled"] = bool(cfg.get("fall_enabled", True))
         cfg["fall_conf"] = round(max(0.15, min(0.95, float(cfg.get("fall_conf", 0.45)))), 2)
         cfg["fall_confirm_sec"] = round(max(0.5, min(20.0, float(cfg.get("fall_confirm_sec", 3.5)))), 1)
@@ -2108,20 +2127,28 @@ class Database:
             return transcripts
         with self._lock:
             sightings = self._conn.execute(
-                "SELECT s.person_id, s.person_name, s.channel_id, s.seen_at, p.avatar_path "
+                "SELECT s.person_id, s.person_name, s.channel_id, s.seen_at, p.avatar_path, p.is_known "
                 "FROM person_zone_sightings s LEFT JOIN persons p ON p.id = s.person_id "
                 "WHERE s.date_str = ? ORDER BY s.seen_at ASC",
                 (date_str,),
             ).fetchall()
 
-        by_ch: dict[int, list[tuple[datetime, int, str, str]]] = {}
+        # channel -> (sighting times, people), both in time order
+        by_ch: dict[int, tuple[list[datetime], list[dict[str, Any]]]] = {}
         for r in sightings:
             try:
                 dt = datetime.fromisoformat(r["seen_at"])
             except Exception:
                 continue
-            by_ch.setdefault(int(r["channel_id"]), []).append(
-                (dt, int(r["person_id"]), r["person_name"], self._person_image_url(r["avatar_path"] or ""))
+            times, people = by_ch.setdefault(int(r["channel_id"]), ([], []))
+            times.append(dt)
+            people.append(
+                {
+                    "person_id": int(r["person_id"]),
+                    "name": r["person_name"],
+                    "is_known": bool(r["is_known"]),
+                    "avatar_url": self._person_image_url(r["avatar_path"] or ""),
+                }
             )
 
         half_win = timedelta(minutes=window_minutes)
@@ -2137,13 +2164,9 @@ class Database:
             except Exception:
                 tx["present_persons"] = []
                 continue
-            lo = tx_start - half_win
-            hi = tx_end + half_win
-            matched: dict[int, dict[str, Any]] = {}
-            for dt, pid, pname, av in cands:
-                if lo <= dt <= hi:
-                    matched[pid] = {"person_id": pid, "name": pname, "avatar_url": av}
-            tx["present_persons"] = list(matched.values())
+            times, people = cands
+            nearby = people[bisect_left(times, tx_start - half_win) : bisect_right(times, tx_end + half_win)]
+            tx["present_persons"] = list({p["person_id"]: p for p in nearby}.values())
         return transcripts
 
     def close(self) -> None:

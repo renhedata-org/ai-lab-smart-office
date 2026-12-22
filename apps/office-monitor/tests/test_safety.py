@@ -76,6 +76,11 @@ from app.safety import (  # noqa: E402
     point_in_polygon,
 )
 from app.safety_models import analyze_pose_fall  # noqa: E402
+from app.summarizer import (  # noqa: E402
+    _select_relevant,
+    _split_chunks,
+    _transcript_lines,
+)
 
 
 class TestBarkNotifier(unittest.TestCase):
@@ -169,48 +174,31 @@ class TestPoseAndSafetyTrackers(unittest.TestCase):
         fallen = analyze_pose_fall({"x1": 0.25, "y1": 0.66, "x2": 0.78, "y2": 0.84, "keypoints": kps_fall})
         self.assertTrue(fallen["is_fallen_pose"])
 
-    def test_fire_temporal_filter_ignores_zone_and_single_frame(self) -> None:
-        filt = FireSmokeTemporalFilter()
+    @staticmethod
+    def _run_fire(filt: FireSmokeTemporalFilter, det: dict, times: list[float], ignore: list | None = None) -> list[float]:
+        return [
+            t for t in times if filt.update([det], now_ts=t, fire_ignore_zones=ignore or [], confirm_frames=3)
+        ]
+
+    def test_fire_filter_needs_repeated_hits_outside_ignore_zones(self) -> None:
         ignore = [[[0.0, 0.0], [0.3, 0.0], [0.3, 0.3], [0.0, 0.3]]]
+        ignored = {"x1": 0.05, "y1": 0.05, "x2": 0.15, "y2": 0.15, "conf": 0.92, "label": "fire"}
+        fire = {"x1": 0.50, "y1": 0.50, "x2": 0.60, "y2": 0.60, "conf": 0.62, "label": "fire"}
+        self.assertEqual(self._run_fire(FireSmokeTemporalFilter(), ignored, [0, 1, 2, 3, 4], ignore), [])
+        self.assertEqual(self._run_fire(FireSmokeTemporalFilter(), fire, [0, 1]), [])
+        self.assertEqual(self._run_fire(FireSmokeTemporalFilter(), fire, [0, 20, 40, 60]), [])
+        self.assertEqual(self._run_fire(FireSmokeTemporalFilter(), fire, [0, 1, 2]), [2])
 
-        # Inside ignore zone -> never triggers
-        box_ignored = {"x1": 0.05, "y1": 0.05, "x2": 0.15, "y2": 0.15, "conf": 0.92, "label": "fire"}
-        for i in range(6):
-            self.assertEqual(
-                filt.update([box_ignored], now_ts=float(i), fire_ignore_zones=ignore, confirm_frames=3),
-                [],
-            )
-
-        # Static low-conf object outside ignore zone -> no dynamic change -> suppressed
-        static_box = {"x1": 0.50, "y1": 0.50, "x2": 0.60, "y2": 0.60, "conf": 0.55, "label": "fire"}
-        for i in range(5):
-            self.assertEqual(
-                filt.update(
-                    [static_box],
-                    now_ts=10.0 + i,
-                    fire_ignore_zones=ignore,
-                    confirm_frames=3,
-                    frame_diff_fn=lambda _b: 0.5,
-                ),
-                [],
-            )
-
-        # Dynamic flickering fire -> triggers on 3rd hit
-        filt.reset()
-        hits = []
-        for i in range(3):
-            b = {"x1": 0.50, "y1": 0.50, "x2": 0.60 + i * 0.01, "y2": 0.60 + i * 0.01, "conf": 0.62, "label": "fire"}
-            hits.extend(
-                filt.update(
-                    [b],
-                    now_ts=20.0 + i,
-                    fire_ignore_zones=ignore,
-                    confirm_frames=3,
-                    frame_diff_fn=lambda _b: 8.0,
-                )
-            )
-        self.assertEqual(len(hits), 1)
-        self.assertEqual(hits[0]["alert_type"], "fire")
+    def test_fire_filter_alerts_once_per_event(self) -> None:
+        fire = {"x1": 0.50, "y1": 0.50, "x2": 0.60, "y2": 0.60, "conf": 0.62, "label": "fire"}
+        filt = FireSmokeTemporalFilter()
+        # A steady fire alerts at once and reminds every ten minutes
+        self.assertEqual(self._run_fire(filt, fire, list(range(0, 1200))), [2, 602])
+        # A new fire after a quiet period is a new event
+        self.assertEqual(self._run_fire(filt, fire, [1400, 1401, 1402]), [1402])
+        # Rapid growth alerts again without waiting for the reminder
+        grown = dict(fire, x1=0.45, y1=0.45, x2=0.65, y2=0.65)
+        self.assertEqual(self._run_fire(filt, grown, [1410, 1438, 1439, 1440]), [1440])
 
     def test_person_fall_tracker_requires_sustained_posture(self) -> None:
         tracker = PersonFallTracker()
@@ -233,61 +221,61 @@ class TestPoseAndSafetyTrackers(unittest.TestCase):
         self.assertTrue(point_in_polygon(0.5, 0.5, sq))
         self.assertFalse(point_in_polygon(0.1, 0.5, sq))
 
-    def test_desk_drop_shadow_and_reflection_filter(self) -> None:
-        # Soft cast shadow / low-edge reflection -> rejected
-        self.assertTrue(DeskDropWatcher.is_shadow_or_reflection(luma_ratio=0.72, delta_chroma=4.5, edge_gain=18.0))
-        self.assertTrue(DeskDropWatcher.is_shadow_or_reflection(luma_ratio=0.80, delta_chroma=9.0, edge_gain=30.0))
-        # Solid textured / colored object -> kept
-        self.assertFalse(DeskDropWatcher.is_shadow_or_reflection(luma_ratio=0.65, delta_chroma=18.0, edge_gain=48.0))
-        self.assertFalse(DeskDropWatcher.is_shadow_or_reflection(luma_ratio=1.15, delta_chroma=6.0, edge_gain=42.0))
-
-    def test_desk_drop_kinematics_rejects_slow_fp_and_accepts_free_fall(self) -> None:
-        def _pts(dy: float, dt: float, dx: float = 0.01, edge: float = 55.0):
-            b0 = {"x1": 0.4, "y1": 0.4, "x2": 0.44, "y2": 0.44}
-            b1 = {"x1": 0.4 + dx * 0.5, "y1": 0.4 + dy * 0.5, "x2": 0.44 + dx * 0.5, "y2": 0.44 + dy * 0.5}
-            b2 = {"x1": 0.4 + dx, "y1": 0.4 + dy, "x2": 0.44 + dx, "y2": 0.44 + dy}
+    def test_fall_kinematics(self) -> None:
+        def track(dy: float, dt: float, dx: float = 0.01, power: float = 2.0, n: int = 5):
+            box = {"x1": 0.4, "y1": 0.4, "x2": 0.44, "y2": 0.44}
             return [
-                (0.0, 0.42, 0.42, b0, 0.002, edge),
-                (dt * 0.5, 0.42 + dx * 0.5, 0.42 + dy * 0.5, b1, 0.002, edge),
-                (dt, 0.42 + dx, 0.42 + dy, b2, 0.002, edge),
+                (dt * i / (n - 1), 0.4 + dx * i / (n - 1), 0.4 + dy * (i / (n - 1)) ** power, box) for i in range(n)
             ]
 
-        # Observed production false positives (slow walking/shadow drift 0.097-0.196/s, 0.60-1.59s)
-        for dy, dt, dx in (
-            (0.1041, 0.60, 0.0436),
-            (0.2304, 1.59, 0.1426),
-            (0.1447, 1.00, 0.0684),
-            (0.1169, 1.21, 0.0170),
-            (0.1111, 0.96, 0.0443),
-            (0.0649, 0.60, 0.0332),
-            (0.2362, 1.21, 0.0071),
-        ):
-            ok, _ = DeskDropWatcher.evaluate_drop_track(
-                points=_pts(dy, dt, dx, edge=55.0),
-                down_streak=2,
-                sensitivity=0.50,
-                near_person_corridor=False,
-            )
-            self.assertFalse(ok, f"Should reject slow FP dy={dy}, dt={dt}, dx={dx}")
+        def falls(points, sensitivity: float = 0.5) -> bool:
+            return DeskDropWatcher.evaluate_fall(points, sensitivity)[0]
 
-        # Corridor-adjacent low-edge motion -> rejected even if fast enough
-        ok_corr, _ = DeskDropWatcher.evaluate_drop_track(
-            points=_pts(0.18, 0.40, 0.01, edge=30.0),
-            down_streak=2,
-            sensitivity=0.50,
-            near_person_corridor=True,
-        )
-        self.assertFalse(ok_corr)
+        self.assertTrue(falls(track(0.18, 0.40)))
+        self.assertTrue(falls(track(0.10, 0.35, dx=0.11)))  # slanted by the ceiling camera
+        self.assertFalse(falls(track(0.18, 0.40, power=1.0)))  # constant speed: a hand or a walker
+        self.assertFalse(falls(track(0.15, 1.0)))  # too slow
+        self.assertFalse(falls(track(0.02, 0.10)))  # too short
+        self.assertFalse(falls(track(0.05, 0.20, dx=0.12)))  # sideways
+        self.assertFalse(falls(track(-0.10, 0.30)))  # upwards
+        self.assertFalse(falls(track(0.18, 0.40)[:2]))
 
-        # Realistic free-fall drop -> accepted
-        ok_real, meta = DeskDropWatcher.evaluate_drop_track(
-            points=_pts(0.18, 0.40, 0.01, edge=55.0),
-            down_streak=2,
-            sensitivity=0.50,
-            near_person_corridor=False,
+
+class TestTranscriptPrompt(unittest.TestCase):
+    @staticmethod
+    def _row(minute: int, text: str, confidence: float | None = 0.8, channel: str = "D3") -> dict:
+        start = f"2026-12-21T10:{minute:02d}:00+08:00"
+        return {
+            "channel_name": channel,
+            "start_time": start,
+            "end_time": start.replace(":00+", ":05+"),
+            "text": text,
+            "confidence": confidence,
+        }
+
+    def test_untrusted_lines_are_dropped_or_marked(self) -> None:
+        lines = _transcript_lines(
+            [self._row(0, "可靠"), self._row(5, "编造", 0.05), self._row(10, "含糊", 0.25), self._row(15, "旧数据", None)]
         )
-        self.assertTrue(ok_real)
-        self.assertGreaterEqual(meta["velocity"], 0.44)
+        self.assertEqual(lines, ["[10:00][D3] 可靠", "[10:10][D3] （存疑）含糊", "[10:15][D3] 旧数据"])
+
+    def test_consecutive_turns_of_a_channel_are_joined(self) -> None:
+        rows = [self._row(0, "甲"), self._row(1, "乙"), self._row(1, "丙", channel="D7"), self._row(2, "丁")]
+        self.assertEqual(_transcript_lines(rows), ["[10:00][D3] 甲 乙", "[10:01][D7] 丙", "[10:02][D3] 丁"])
+
+    def test_chunks_cover_everything_and_stay_stable_as_the_day_grows(self) -> None:
+        lines = [f"{i:04d}" * 5 for i in range(50)]
+        chunks = _split_chunks(lines, max_chars=200)
+        self.assertEqual("\n".join(chunks).split("\n"), lines)
+        self.assertTrue(all(len(c) <= 200 for c in chunks))
+        self.assertEqual(_split_chunks(lines + ["新增"], max_chars=200)[: len(chunks) - 1], chunks[:-1])
+
+    def test_question_selects_matching_lines_from_a_long_day(self) -> None:
+        lines = [f"[09:{i:02d}][D3] 闲聊内容第{i}句" for i in range(60)]
+        lines[5] = "[09:05][D3] 合同部说九月三十号付款"
+        picked = _select_relevant(lines, "合同什么时候付款？", max_chars=200).split("\n")
+        self.assertEqual(picked[0], lines[5])
+        self.assertEqual(picked[-1], lines[-1])
 
 
 class TestSafetyDatabase(unittest.TestCase):
@@ -312,6 +300,18 @@ class TestSafetyDatabase(unittest.TestCase):
         self.assertEqual(saved["fire_conf"], 0.95)
         self.assertEqual(saved["cooldown_sec"], 5)
         self.assertEqual(saved["channels"], [2, 3])
+        self.assertEqual(self.db.get_safety_config()["fire_conf"], 0.95)
+
+    def test_thresholds_of_older_detectors_are_dropped(self) -> None:
+        self.db.set_kv(
+            "safety_config",
+            {"fire_conf": 0.85, "smoke_conf": 0.85, "desk_drop_sensitivity": 0.15, "cooldown_sec": 170, "channels": [4]},
+        )
+        cfg = self.db.get_safety_config()
+        defaults = Database.DEFAULT_SAFETY_CONFIG
+        for key in ("fire_conf", "smoke_conf", "desk_drop_sensitivity"):
+            self.assertEqual(cfg[key], defaults[key])
+        self.assertEqual((cfg["cooldown_sec"], cfg["channels"]), (170, [4]))
 
     def test_tightened_desk_polygons_exclude_observed_walkway_fps(self) -> None:
         cfg = self.db.get_safety_config()

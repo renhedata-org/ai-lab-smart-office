@@ -129,8 +129,12 @@ const OccupancyTrend = memo(function OccupancyTrend({ history }: { history: Occu
   // Keyed on the tail sample: identical data keeps the same series/categories
   // identities so the chart's springs do not restart.
   const chartData = useMemo(() => {
-    const step = history.length > CHART_MAX_POINTS ? Math.ceil(history.length / CHART_MAX_POINTS) : 1;
-    const sampled = history.filter((_, idx) => idx % step === 0 || idx === history.length - 1);
+    const step = Math.ceil(history.length / CHART_MAX_POINTS);
+    // Each point shows its interval's busiest sample, so the curve reaches the day's real peak
+    const sampled: OccupancySample[] = [];
+    for (let i = 0; i < history.length; i += step) {
+      sampled.push(history.slice(i, i + step).reduce((a, b) => (b.total_count > a.total_count ? b : a)));
+    }
     const categories = sampled.map((s) => formatTimeShort(s.sampled_at));
     const series: LineChartSeries[] = [
       {

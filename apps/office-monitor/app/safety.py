@@ -13,7 +13,6 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from typing import Any
 
 from .config import Settings
@@ -100,17 +99,21 @@ def polygon_to_mask(poly: list[list[float]], width: int, height: int):
 class _FireCluster:
     label: str
     bbox: dict[str, float]
-    hits: deque[tuple[float, float, float, float, float]] = field(default_factory=lambda: deque(maxlen=20))
-    # (ts, conf, cx, cy, area)
-    dynamic_hits: int = 0
-    last_ts: float = 0.0
-    last_alert_ts: float = -1e9
+    last_ts: float
+    hits: deque[tuple[float, float]] = field(default_factory=lambda: deque(maxlen=20))  # (ts, conf)
+    alerted_ts: float | None = None
+    alerted_area: float = 0.0
 
 
 class FireSmokeTemporalFilter:
-    """Suppresses single-frame glitches and static orange/red office items."""
+    """Turns repeated fire/smoke detections at one place into a single alert per event."""
 
     WINDOW_SEC = 8.0
+    # One continuous event alerts once, then again only if it keeps going or clearly grows
+    EPISODE_GAP_SEC = 90.0
+    REALERT_SEC = 600.0
+    GROWTH_RATIO = 2.0
+    GROWTH_REALERT_SEC = 30.0
 
     def __init__(self) -> None:
         self._clusters: list[_FireCluster] = []
@@ -118,27 +121,35 @@ class FireSmokeTemporalFilter:
     def reset(self) -> None:
         self._clusters.clear()
 
+    def _should_alert(self, cluster: _FireCluster, area: float, now_ts: float) -> bool:
+        if cluster.alerted_ts is None:
+            return True
+        since = now_ts - cluster.alerted_ts
+        return since >= self.REALERT_SEC or (
+            since >= self.GROWTH_REALERT_SEC and area >= cluster.alerted_area * self.GROWTH_RATIO
+        )
+
     def update(
         self,
         detections: list[dict[str, Any]],
         *,
         now_ts: float,
         fire_ignore_zones: list[list[list[float]]],
-        confirm_frames: int = 4,
-        frame_diff_fn=None,
+        confirm_frames: int = 3,
     ) -> list[dict[str, Any]]:
         """Process one batch of raw detections and return confirmed fire/smoke alerts."""
         confirm_n = max(1, int(confirm_frames))
-        # Prune stale clusters
-        self._clusters = [c for c in self._clusters if (now_ts - c.last_ts) <= self.WINDOW_SEC]
+        self._clusters = [
+            c
+            for c in self._clusters
+            if (now_ts - c.last_ts) <= (self.WINDOW_SEC if c.alerted_ts is None else self.EPISODE_GAP_SEC)
+        ]
 
         emitted: list[dict[str, Any]] = []
         for det in detections:
             label = "smoke" if det.get("label") == "smoke" else "fire"
             area = box_area(det)
-            if area < 0.0005:
-                continue
-            if box_in_any_polygon(det, fire_ignore_zones):
+            if area < 0.0005 or box_in_any_polygon(det, fire_ignore_zones):
                 continue
 
             conf = float(det.get("conf", 0.0))
@@ -157,56 +168,32 @@ class FireSmokeTemporalFilter:
                         best_score = score
                         matched = c
 
+            bbox = {k: float(det[k]) for k in ("x1", "y1", "x2", "y2")}
             if matched is None:
-                matched = _FireCluster(
-                    label=label,
-                    bbox={k: float(det[k]) for k in ("x1", "y1", "x2", "y2")},
-                    last_ts=now_ts,
-                )
+                matched = _FireCluster(label=label, bbox=bbox, last_ts=now_ts)
                 self._clusters.append(matched)
-
-            # Check dynamic flicker/growth to filter static red/orange objects (e.g. bag/hydrant/lamps)
-            is_dynamic = conf >= 0.78
-            if not is_dynamic and matched.hits:
-                _, _, pcx, pcy, parea = matched.hits[-1]
-                pos_delta = math.hypot(cx - pcx, cy - pcy)
-                area_ratio = abs(area - parea) / max(parea, 1e-6)
-                if pos_delta >= 0.015 or area_ratio >= 0.08:
-                    is_dynamic = True
-            if not is_dynamic and frame_diff_fn is not None:
-                try:
-                    if float(frame_diff_fn(det)) >= 3.5:
-                        is_dynamic = True
-                except Exception:
-                    pass
-
-            if is_dynamic:
-                matched.dynamic_hits += 1
-
-            matched.hits.append((now_ts, conf, cx, cy, area))
-            matched.bbox = {k: float(det[k]) for k in ("x1", "y1", "x2", "y2")}
+            matched.bbox = bbox
             matched.last_ts = now_ts
+            matched.hits.append((now_ts, conf))
 
             recent = [h for h in matched.hits if (now_ts - h[0]) <= self.WINDOW_SEC]
-            if (
-                len(recent) >= confirm_n
-                and (matched.dynamic_hits >= 1 or conf >= 0.78)
-                and (now_ts - matched.last_alert_ts) >= self.WINDOW_SEC
-            ):
-                avg_conf = sum(h[1] for h in recent) / len(recent)
-                matched.last_alert_ts = now_ts
-                emitted.append(
-                    {
-                        "alert_type": label,
-                        "severity": "critical" if label == "fire" else "warning",
-                        "title": "检测到疑似明火" if label == "fire" else "检测到疑似烟雾",
-                        "summary": f"连续 {len(recent)} 帧检测到{('明火' if label == 'fire' else '烟雾')}特征（动态变化确认）",
-                        "confidence": round(max(conf, avg_conf), 3),
-                        "zone_name": "",
-                        "bbox": [matched.bbox],
-                        "meta": {"hits": len(recent), "dynamic_hits": matched.dynamic_hits},
-                    }
-                )
+            if len(recent) < confirm_n or not self._should_alert(matched, area, now_ts):
+                continue
+            matched.alerted_ts = now_ts
+            matched.alerted_area = area
+            name = "明火" if label == "fire" else "烟雾"
+            emitted.append(
+                {
+                    "alert_type": label,
+                    "severity": "critical" if label == "fire" else "warning",
+                    "title": f"检测到疑似{name}",
+                    "summary": f"{self.WINDOW_SEC:.0f} 秒内 {len(recent)} 次检测到持续变化的{name}特征",
+                    "confidence": round(sum(h[1] for h in recent) / len(recent), 3),
+                    "zone_name": "",
+                    "bbox": [bbox],
+                    "meta": {"hits": len(recent), "change": det.get("change")},
+                }
+            )
         return emitted
 
 
@@ -350,61 +337,113 @@ class PersonFallTracker:
 
 
 # ------------------------------------------------------------------
-# Trophy / plaque rack watcher (D2 showcase baseline + fall trigger)
+# Trophy / plaque rack watcher
 # ------------------------------------------------------------------
+@dataclass
+class _RackReference:
+    """Appearance of an intact rack under one lighting state."""
+
+    gray: Any
+    last_used_ts: float
+
+
 class TrophyRackWatcher:
-    """Monitors fixed display racks (e.g. D2 trophy/plaque shelf) via baseline diff + drop motion."""
+    """Reports items that go missing from, or tip over on, a fixed display rack.
+
+    Metal plaques reflect every lamp, so brightness and edges change whenever the light does. The rack is
+    therefore compared by local structure (zero-mean normalized correlation, immune to brightness and
+    contrast) against references kept per lighting state.
+    """
+
+    SAMPLE_SEC = 0.5
+    MEDIAN_SAMPLES = 5
+    WINDOW_PX = 15
+    MIN_TEXTURE_STD = 6.0
+    MAX_CORRELATION = 0.45
+    SATURATED = 248
+    # Median gray difference over the rack: a lamp shifts most of it, a missing item only a corner
+    SAME_LIGHT_DIFF = 6.0
+    MAX_REFERENCES = 6
+    CONFIRM_SEC = 6.0
+    PERSON_CLEAR_SEC = 3.0
+    ADAPT_RATE = 0.03
 
     def __init__(self, zone_name: str, polygon: list[list[float]]) -> None:
         self.zone_name = zone_name
         self.polygon = polygon
+        self._shape: tuple[int, int] | None = None
+        self._crop: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._mask = None
         self._roi_area = 1
-        self._ref_gray = None
-        self._ref_edge = None
-        self._prev_gray = None
+        self._samples: deque[Any] = deque(maxlen=self.MEDIAN_SAMPLES)
+        self._refs: list[_RackReference] = []
+        self._last_sample_ts = -1e9
         self._last_person_ts = -1e9
-        self._change_since_ts: float | None = None
-        self._last_drop_motion_ts = -1e9
-        self._last_alert_ts = -1e9
-        self._prev_frame_mean: float | None = None
-        self._last_motion_center: tuple[float, float] | None = None
+        self._pending_since: float | None = None
+        self._pending_box: dict[str, float] | None = None
 
     def reset_baseline(self) -> None:
-        self._ref_gray = None
-        self._ref_edge = None
-        self._prev_gray = None
-        self._change_since_ts = None
-        self._last_drop_motion_ts = -1e9
-        self._last_motion_center = None
+        self._samples.clear()
+        self._refs.clear()
+        self._pending_since = None
+        self._pending_box = None
 
     def _ensure_mask(self, h: int, w: int) -> None:
-        if self._mask is None or self._mask.shape != (h, w):
-            self._mask = polygon_to_mask(self.polygon, w, h)
-            self._roi_area = max(1, int((self._mask > 0).sum()))
-            self.reset_baseline()
+        if self._shape == (h, w):
+            return
+        self._shape = (h, w)
+        full = polygon_to_mask(self.polygon, w, h)
+        pad = self.WINDOW_PX
+        x1 = max(0, int(min(p[0] for p in self.polygon) * w) - pad)
+        x2 = min(w, int(max(p[0] for p in self.polygon) * w) + pad)
+        y1 = max(0, int(min(p[1] for p in self.polygon) * h) - pad)
+        y2 = min(h, int(max(p[1] for p in self.polygon) * h) + pad)
+        self._crop = (x1, y1, x2, y2)
+        self._mask = full[y1:y2, x1:x2] > 0
+        self._roi_area = max(1, int(self._mask.sum()))
+        self.reset_baseline()
 
-    def _person_overlaps_roi(self, person_boxes: list[dict[str, Any]]) -> bool:
-        xs = [p[0] for p in self.polygon]
-        ys = [p[1] for p in self.polygon]
+    def _person_near(self, person_boxes: list[dict[str, Any]]) -> bool:
         pad = 0.04
-        rx1, rx2 = max(0.0, min(xs) - pad), min(1.0, max(xs) + pad)
-        ry1, ry2 = max(0.0, min(ys) - pad), min(1.0, max(ys) + pad)
-        roi_box = {"x1": rx1, "y1": ry1, "x2": rx2, "y2": ry2}
-        return any(bbox_iou(roi_box, pb) > 0.02 for pb in person_boxes)
+        rx1, rx2 = min(p[0] for p in self.polygon) - pad, max(p[0] for p in self.polygon) + pad
+        ry1, ry2 = min(p[1] for p in self.polygon) - pad, max(p[1] for p in self.polygon) + pad
+        return any(
+            float(b["x1"]) < rx2 and float(b["x2"]) > rx1 and float(b["y1"]) < ry2 and float(b["y2"]) > ry1
+            for b in person_boxes
+        )
 
-    def _normalize_gray(self, gray):
+    def _reference_for(self, cur) -> _RackReference | None:
+        import numpy as np
+
+        best: _RackReference | None = None
+        best_diff = self.SAME_LIGHT_DIFF
+        for ref in self._refs:
+            diff = float(np.median(np.abs(cur - ref.gray)[self._mask]))
+            if diff <= best_diff:
+                best, best_diff = ref, diff
+        return best
+
+    def _changed_mask(self, cur, ref):
         import cv2
         import numpy as np
 
-        g = cv2.GaussianBlur(gray, (5, 5), 0).astype(np.float32)
-        vals = g[self._mask > 0]
-        mean = float(vals.mean()) if vals.size else float(g.mean())
-        return g - mean
+        k = (self.WINDOW_PX, self.WINDOW_PX)
+        mc, mr = cv2.blur(cur, k), cv2.blur(ref, k)
+        std_c = np.sqrt(np.maximum(cv2.blur(cur * cur, k) - mc * mc, 0.0))
+        std_r = np.sqrt(np.maximum(cv2.blur(ref * ref, k) - mr * mr, 0.0))
+        textured = (std_r >= self.MIN_TEXTURE_STD) & self._mask
+        if not textured.any():
+            return textured
+        corr = (cv2.blur(cur * ref, k) - mc * mr) / (std_c * std_r + 1e-3)
+        # Lost texture only counts beyond the contrast change shared by the whole rack
+        gain = float(np.median(std_c[textured] / std_r[textured]))
+        flattened = std_c < 0.3 * gain * std_r
+        glare = cv2.dilate((np.maximum(cur, ref) >= self.SATURATED).astype(np.uint8), np.ones(k, np.uint8)) > 0
+        return textured & ~glare & ((corr < self.MAX_CORRELATION) | flattened)
 
     def update(
         self,
-        frame_bgr,
+        gray,
         *,
         now_ts: float,
         person_boxes: list[dict[str, Any]],
@@ -413,139 +452,75 @@ class TrophyRackWatcher:
         import cv2
         import numpy as np
 
-        h, w = frame_bgr.shape[:2]
+        h, w = gray.shape[:2]
         self._ensure_mask(h, w)
-        gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
-        frame_mean = float(gray.mean())
 
-        # Global lighting flip guard (lights toggled / day-night switch)
-        if self._prev_frame_mean is not None and abs(frame_mean - self._prev_frame_mean) > 22.0:
-            self._prev_frame_mean = frame_mean
-            self.reset_baseline()
-            return None
-        self._prev_frame_mean = frame_mean
-
-        norm_g = self._normalize_gray(gray)
-        sx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-        sy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-        edge = cv2.magnitude(sx, sy)
-
-        if self._ref_gray is None or self._ref_edge is None:
-            self._ref_gray = norm_g.copy()
-            self._ref_edge = edge.copy()
-            self._prev_gray = gray.copy()
-            return None
-
-        person_present = self._person_overlaps_roi(person_boxes)
-        if person_present:
+        if self._person_near(person_boxes):
             self._last_person_ts = now_ts
+        if (now_ts - self._last_person_ts) < self.PERSON_CLEAR_SEC:
+            self._samples.clear()
+            self._pending_since = None
+            return None
+        if (now_ts - self._last_sample_ts) < self.SAMPLE_SEC:
+            return None
+        self._last_sample_ts = now_ts
 
-        # Frame-to-frame motion inside ROI
-        roi_motion_val = 0.0
-        if self._prev_gray is not None:
-            fdiff = cv2.absdiff(gray, self._prev_gray)
-            fdiff_roi = cv2.bitwise_and(fdiff, fdiff, mask=self._mask)
-            roi_motion_val = float(fdiff_roi[self._mask > 0].mean())
+        x1, y1, x2, y2 = self._crop
+        self._samples.append(gray[y1:y2, x1:x2].copy())
+        if len(self._samples) < self.MEDIAN_SAMPLES:
+            return None
+        cur = np.median(np.stack(self._samples), axis=0).astype(np.float32)
+        ref = self._reference_for(cur)
+        if ref is None:
+            # Unseen lighting: learn it instead of comparing across different light
+            self._pending_since = None
+            if len(self._refs) >= self.MAX_REFERENCES:
+                self._refs.remove(min(self._refs, key=lambda r: r.last_used_ts))
+            self._refs.append(_RackReference(cur, now_ts))
+            return None
+        ref.last_used_ts = now_ts
 
-            # Path A: detect fast downward blob inside ROI when no person overlaps
-            if not person_present:
-                _, th = cv2.threshold(fdiff_roi, 24, 255, cv2.THRESH_BINARY)
-                contours, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                best_blob = None
-                best_area = 0.0
-                for cnt in contours:
-                    area = cv2.contourArea(cnt)
-                    if area < self._roi_area * 0.002 or area > self._roi_area * 0.45:
-                        continue
-                    if area > best_area:
-                        x, y, bw, bh = cv2.boundingRect(cnt)
-                        best_area = area
-                        best_blob = ((x + bw * 0.5) / w, (y + bh * 0.5) / h)
-                if best_blob is not None:
-                    if self._last_motion_center is not None:
-                        dx = best_blob[0] - self._last_motion_center[0]
-                        dy = best_blob[1] - self._last_motion_center[1]
-                        if dy >= 0.025 and dy >= 1.3 * abs(dx):
-                            self._last_drop_motion_ts = now_ts
-                    self._last_motion_center = best_blob
-                else:
-                    self._last_motion_center = None
+        changed = self._changed_mask(cur, ref.gray)
+        changed_u8 = cv2.morphologyEx(changed.astype(np.uint8), cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        sens = max(0.1, min(0.95, float(sensitivity)))
+        min_area = self._roi_area * (0.034 - 0.030 * sens)  # sens=0.55 -> 1.75% of the rack
+        count, _, stats, _ = cv2.connectedComponentsWithStats(changed_u8, connectivity=8)
+        best = max(range(1, count), key=lambda i: stats[i][cv2.CC_STAT_AREA], default=0)
+        area = float(stats[best][cv2.CC_STAT_AREA]) if best else 0.0
 
-        self._prev_gray = gray.copy()
-
-        # Skip structural check while a person is right in front of the rack
-        if person_present:
-            self._change_since_ts = None
+        if area < min_area:
+            self._pending_since = None
+            # Follow slow daylight drift, but never absorb a region that looks different
+            rate = np.where(changed, 0.0, self.ADAPT_RATE).astype(np.float32)
+            ref.gray = ref.gray + (cur - ref.gray) * rate
             return None
 
-        # Structural diff against baseline
-        sens = max(0.1, min(0.95, float(sensitivity)))
-        diff_thresh = 34.0 - sens * 18.0  # sens=0.55 -> ~24.1
-        edge_thresh = 70.0 - sens * 34.0  # sens=0.55 -> ~51.3
-        min_blob_ratio = max(0.0018, 0.007 - sens * 0.006)
+        bx, by, bw, bh = (int(v) for v in stats[best][:4])
+        box = {
+            "x1": round((x1 + bx) / w, 4),
+            "y1": round((y1 + by) / h, 4),
+            "x2": round((x1 + bx + bw) / w, 4),
+            "y2": round((y1 + by + bh) / h, 4),
+        }
+        if self._pending_since is None or self._pending_box is None or bbox_iou(self._pending_box, box) < 0.3:
+            self._pending_since = now_ts
+        self._pending_box = box
+        if (now_ts - self._pending_since) < self.CONFIRM_SEC:
+            return None
 
-        gdiff = np.abs(norm_g - self._ref_gray)
-        ediff = np.abs(edge - self._ref_edge)
-        changed = ((gdiff > diff_thresh) & (ediff > edge_thresh * 0.55)) | (ediff > edge_thresh * 1.15)
-        changed_u8 = np.where((self._mask > 0) & changed, 255, 0).astype(np.uint8)
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
-        changed_u8 = cv2.morphologyEx(changed_u8, cv2.MORPH_OPEN, kernel)
-        changed_u8 = cv2.morphologyEx(changed_u8, cv2.MORPH_CLOSE, kernel)
-
-        contours, _ = cv2.findContours(changed_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        biggest_box = None
-        biggest_area = 0.0
-        for cnt in contours:
-            area = cv2.contourArea(cnt)
-            if area >= self._roi_area * min_blob_ratio and area > biggest_area:
-                biggest_area = area
-                x, y, bw, bh = cv2.boundingRect(cnt)
-                biggest_box = {
-                    "x1": round(x / w, 4),
-                    "y1": round(y / h, 4),
-                    "x2": round((x + bw) / w, 4),
-                    "y2": round((y + bh) / h, 4),
-                }
-
-        calm_since_person = (now_ts - self._last_person_ts) >= 3.0
-        if biggest_box is not None and calm_since_person:
-            if self._change_since_ts is None:
-                self._change_since_ts = now_ts
-            changed_dur = now_ts - self._change_since_ts
-            fast_drop_hit = (now_ts - self._last_drop_motion_ts) <= 1.4 and changed_dur >= 0.4
-            static_shift_hit = changed_dur >= 3.0
-            if (fast_drop_hit or static_shift_hit) and (now_ts - self._last_alert_ts) >= 5.0:
-                self._last_alert_ts = now_ts
-                self._change_since_ts = None
-                ratio = biggest_area / self._roi_area
-                conf = min(0.95, 0.58 + ratio * 4.0)
-                # Re-anchor baseline after alerting so the displaced state won't loop forever
-                self._ref_gray = norm_g.copy()
-                self._ref_edge = edge.copy()
-                return {
-                    "alert_type": "trophy_drop",
-                    "severity": "warning",
-                    "title": f"{self.zone_name}异常变动",
-                    "summary": (
-                        "检测到快速下坠运动并伴随展架结构变化"
-                        if fast_drop_hit
-                        else f"检测到展示架出现持续缺块/倾倒变化（约占区域 {ratio * 100:.1f}%）"
-                    ),
-                    "confidence": round(conf, 3),
-                    "zone_name": self.zone_name,
-                    "bbox": [biggest_box],
-                    "meta": {
-                        "mode": "fast_drop" if fast_drop_hit else "baseline_diff",
-                        "changed_ratio": round(ratio, 4),
-                    },
-                }
-        else:
-            self._change_since_ts = None
-            # Slowly adapt baseline when scene is calm and person-free
-            if roi_motion_val < 2.2 and calm_since_person:
-                cv2.accumulateWeighted(norm_g, self._ref_gray, 0.005)
-                cv2.accumulateWeighted(edge, self._ref_edge, 0.005)
-        return None
+        ratio = area / self._roi_area
+        self._refs = [_RackReference(cur, now_ts)]
+        self._pending_since = None
+        return {
+            "alert_type": "trophy_drop",
+            "severity": "warning",
+            "title": f"{self.zone_name}异常变动",
+            "summary": f"展示架物品缺失或倾倒，已持续 {self.CONFIRM_SEC:.0f} 秒（约占展架 {ratio * 100:.1f}%）",
+            "confidence": round(min(0.95, 0.6 + ratio * 4.0), 3),
+            "zone_name": self.zone_name,
+            "bbox": [box],
+            "meta": {"changed_ratio": round(ratio, 4)},
+        }
 
 
 # ------------------------------------------------------------------
@@ -553,314 +528,255 @@ class TrophyRackWatcher:
 # ------------------------------------------------------------------
 @dataclass
 class _DropTrack:
-    track_id: int
-    points: deque[tuple[float, float, float, dict[str, float], float, float]] = field(
-        default_factory=lambda: deque(maxlen=15)
-    )
-    # (ts, cx, cy, bbox, norm_area, edge_gain)
-    down_streak: int = 0
-    misses: int = 0
-    alerted: bool = False
+    points: list[tuple[float, float, float, dict[str, float]]]  # (ts, cx, cy, bbox)
+    before: Any  # gray frame from just before the object moved
+
+
+@dataclass
+class _PendingLanding:
+    track: _DropTrack
+    meta: dict[str, Any]
+    after: list[Any] = field(default_factory=list)
 
 
 class DeskDropWatcher:
-    """Detects fast downward-falling non-person objects inside desk/table ROIs."""
+    """Detects an object that falls off a desk and comes to rest below it.
 
-    def __init__(self, zone_name: str, polygon: list[list[float]] | None = None) -> None:
+    An object leaves the desk outline as soon as it falls, so motion is followed in the area swept below
+    the desk; only the start has to be on it. A candidate becomes an alert only when, after the motion
+    stops, something new is lying at the landing point.
+    """
+
+    BELOW_DESK = 0.35  # how far below the desk outline a fall is followed (frame heights)
+    EDGE_MARGIN = 0.05  # a fall may first be seen this far below the edge
+    DIFF_THRESHOLD = 18
+    MAX_TRACK_SEC = 1.0
+    TRACK_GAP_SEC = 0.25
+    SETTLE_SEC = 0.8
+    VERIFY_SEC = 1.8
+    MIN_LANDING_CHANGE = 14.0
+    REPEAT_SEC = 5.0
+
+    def __init__(self, zone_name: str, polygon: list[list[float]]) -> None:
         self.zone_name = zone_name
         self.polygon = polygon
-        self._mask = None
-        self._mog = None
-        self._next_id = 1
-        self._tracks: dict[int, _DropTrack] = {}
+        self._shape: tuple[int, int] | None = None
+        self._crop: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._path_mask = None
+        self._history: deque[tuple[float, Any]] = deque()
+        self._tracks: list[_DropTrack] = []
+        self._pending: list[_PendingLanding] = []
         self._last_alert_ts = -1e9
-        self._frames_seen = 0
-        self._person_history: deque[tuple[float, list[dict[str, Any]]]] = deque(maxlen=12)
 
     def reset_baseline(self) -> None:
-        self._mog = None
+        self._history.clear()
         self._tracks.clear()
-        self._frames_seen = 0
-        self._person_history.clear()
+        self._pending.clear()
 
-    def _ensure_init(self, h: int, w: int) -> None:
+    def _ensure_mask(self, h: int, w: int) -> None:
         import cv2
+        import numpy as np
 
-        if self._mog is None:
-            self._mog = cv2.createBackgroundSubtractorMOG2(history=250, varThreshold=36, detectShadows=True)
-            self._mog.setShadowThreshold(0.55)
-        if self.polygon and (self._mask is None or self._mask.shape != (h, w)):
-            self._mask = polygon_to_mask(self.polygon, w, h)
+        if self._shape == (h, w):
+            return
+        self._shape = (h, w)
+        mask = np.zeros((h, w), dtype=np.uint8)
+        steps = max(1, int(self.BELOW_DESK * h / 4))
+        for i in range(steps + 1):
+            dy = self.BELOW_DESK * i / steps
+            pts = np.array([[int(x * w), int((y + dy) * h)] for x, y in self.polygon], dtype=np.int32)
+            cv2.fillPoly(mask, [pts], 255)
+        ys, xs = np.nonzero(mask)
+        x1, y1, x2, y2 = int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+        self._crop = (x1, y1, x2, y2)
+        self._path_mask = mask[y1:y2, x1:x2]
+        self.reset_baseline()
 
     @staticmethod
-    def is_shadow_or_reflection(*, luma_ratio: float, delta_chroma: float, edge_gain: float) -> bool:
-        """Pure filter rejecting cast shadows and soft glossy reflections."""
-        if edge_gain < 22.0 and delta_chroma < 10.0:
-            return True
-        if 0.40 <= luma_ratio <= 0.96 and delta_chroma < 14.0 and edge_gain < 36.0:
-            return True
-        return False
-
-    @staticmethod
-    def evaluate_drop_track(
-        *,
-        points: list[tuple[float, float, float, dict[str, float], float, float]],
-        down_streak: int,
-        sensitivity: float,
-        near_person_corridor: bool,
+    def evaluate_fall(
+        points: list[tuple[float, float, float, dict[str, float]]], sensitivity: float
     ) -> tuple[bool, dict[str, Any]]:
-        """Evaluate whether a tracked blob exhibits physically plausible free-fall drop kinematics."""
-        sens = max(0.1, min(0.95, float(sensitivity)))
-        min_dy = 0.13 - sens * 0.06  # sens=0.50 -> 0.10
-        min_vel = 0.36 - sens * 0.18  # sens=0.50 -> 0.27 /s
-        min_dt = 0.18
-        max_dt = 0.95
-
-        if len(points) < 3 or down_streak < 2:
+        """Check that a track moves like free fall: downward, fast, and accelerating."""
+        if len(points) < 3:
             return False, {}
-
-        t0, x0, y0, _, _, _ = points[0]
-        t1, x1, y1, _, _, _ = points[-1]
+        t0, x0, y0, _ = points[0]
+        t1, x1, y1, _ = points[-1]
         dt = t1 - t0
-        total_dy = y1 - y0
-        total_dx = abs(x1 - x0)
-        vel = total_dy / max(0.05, dt)
-        avg_edge = sum(float(p[5]) for p in points) / len(points)
-
+        dy = y1 - y0
+        dx = abs(x1 - x0)
+        if dt <= 0.0:
+            return False, {}
+        # Half-way in time a uniformly moving object is half-way down; a falling one is not there yet
+        mid_t = t0 + dt / 2
+        mid_y = y0
+        for (ta, _, ya, _), (tb, _, yb, _) in zip(points, points[1:]):
+            if ta <= mid_t <= tb:
+                mid_y = ya + (yb - ya) * (mid_t - ta) / max(1e-6, tb - ta)
+                break
+        first_half = (mid_y - y0) / max(1e-6, dy)
+        velocity = dy / dt
         meta = {
-            "total_dy": round(total_dy, 4),
-            "total_dx": round(total_dx, 4),
-            "velocity": round(vel, 3),
+            "total_dy": round(dy, 4),
+            "total_dx": round(dx, 4),
+            "velocity": round(velocity, 3),
             "duration_sec": round(dt, 2),
-            "edge_gain": round(avg_edge, 1),
+            "first_half": round(first_half, 2),
         }
+        sens = max(0.1, min(0.95, float(sensitivity)))
+        ok = (
+            dy >= 0.06 - 0.04 * sens  # sens=0.50 -> 4% of the frame height
+            and dx <= 1.3 * dy  # ceiling cameras see a vertical fall as a slanted one
+            and velocity >= 0.26 - 0.16 * sens
+            and first_half <= 0.45
+        )
+        return ok, meta
 
-        if not (min_dt <= dt <= max_dt):
-            return False, meta
-        if total_dy < min_dy or total_dy < 2.0 * total_dx or vel < min_vel:
-            return False, meta
-        if near_person_corridor and (vel < max(min_vel * 1.35, 0.36) or avg_edge < 45.0):
-            return False, meta
-        return True, meta
+    def _moving_boxes(self, gray, person_boxes: list[dict[str, Any]]) -> list[dict[str, float]]:
+        """Blobs that moved between the previous two frames and again since (no ghost at the origin)."""
+        import cv2
+        import numpy as np
 
-    @staticmethod
-    def _box_in_person_corridor(box: dict[str, float], recent_person_boxes: list[dict[str, Any]]) -> bool:
-        """Return True if box sits beside or just below a person's torso/legs (shadow/reflection zone)."""
-        cx, cy = box_center(box)
-        for pb in recent_person_boxes:
-            px1, py1, px2, py2 = float(pb["x1"]), float(pb["y1"]), float(pb["x2"]), float(pb["y2"])
-            ph = max(0.0, py2 - py1)
-            if (px1 - 0.15) <= cx <= (px2 + 0.15) and (py1 + 0.25 * ph) <= cy <= (py2 + 0.18 * ph):
-                return True
-        return False
+        h, w = self._shape
+        x1, y1, x2, y2 = self._crop
+        prev, prev2 = self._history[-1][1], self._history[-2][1]
+        moving = cv2.bitwise_and(cv2.absdiff(gray, prev), cv2.absdiff(prev, prev2))
+        fg = ((moving > self.DIFF_THRESHOLD) & (self._path_mask > 0)).astype(np.uint8)
+        # A person filling the view or a light switch moves everything at once
+        if float(fg.mean()) > 0.12:
+            return []
+        for pb in person_boxes:
+            px1 = max(0, int((float(pb["x1"]) - 0.01) * w) - x1)
+            px2 = max(0, int((float(pb["x2"]) + 0.01) * w) - x1)
+            py1 = max(0, int((float(pb["y1"]) - 0.01) * h) - y1)
+            py2 = max(0, int((float(pb["y2"]) + 0.01) * h) - y1)
+            fg[py1:py2, px1:px2] = 0
+        fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        count, _, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+        boxes = []
+        frame_area = float(w * h)
+        for i in range(1, count):
+            bx, by, bw, bh, area = (int(v) for v in stats[i])
+            if not 0.00008 <= area / frame_area <= 0.02:
+                continue
+            boxes.append(
+                {
+                    "x1": (x1 + bx) / w,
+                    "y1": (y1 + by) / h,
+                    "x2": (x1 + bx + bw) / w,
+                    "y2": (y1 + by + bh) / h,
+                }
+            )
+        return boxes
+
+    def _landing_change(self, pending: _PendingLanding, person_boxes: list[dict[str, Any]]) -> float:
+        """Gray change of an object-sized patch at the landing point, from before the fall to after it settled."""
+        import numpy as np
+
+        _, px, py, _ = pending.track.points[-2]
+        _, cx, cy, box = pending.track.points[-1]
+        if any(
+            float(pb["x1"]) <= cx <= float(pb["x2"]) and float(pb["y1"]) <= cy <= float(pb["y2"])
+            for pb in person_boxes
+        ):
+            return 0.0
+        # Reflections slide across glossy desk tops; an object that fell is no longer above the desk
+        if point_in_polygon(cx + (cx - px) * 0.5, cy + (cy - py) * 0.5, self.polygon):
+            return 0.0
+        # The last visible motion is up to 1.5 frame steps short of where the object stopped
+        step_x, step_y = (cx - px) * 1.5, (cy - py) * 1.5
+        h, w = self._shape
+        x1, y1, x2, y2 = self._crop
+        lx1 = max(0, int((box["x1"] + min(0.0, step_x)) * w) - x1 - 2)
+        lx2 = min(x2 - x1, int((box["x2"] + max(0.0, step_x)) * w) - x1 + 3)
+        ly1 = max(0, int(box["y1"] * h) - y1 - 2)
+        ly2 = min(y2 - y1, int((box["y2"] + max(0.0, step_y)) * h) - y1 + 3)
+        if lx2 <= lx1 or ly2 <= ly1:
+            return 0.0
+        after = np.stack([f[ly1:ly2, lx1:lx2] for f in pending.after]).astype(np.float32)
+        # Still moving means a person or a swinging object, not something that came to rest
+        if float(np.abs(after - after[-1]).mean()) > 4.0:
+            return 0.0
+        diff = np.abs(np.median(after, axis=0) - pending.track.before[ly1:ly2, lx1:lx2])
+        object_px = max(24, int((box["x2"] - box["x1"]) * w * (box["y2"] - box["y1"]) * h * 0.6))
+        return float(np.sort(diff, axis=None)[-object_px:].mean())
 
     def update(
         self,
-        frame_bgr,
+        gray,
         *,
         now_ts: float,
         person_boxes: list[dict[str, Any]],
         ignore_zones: list[list[list[float]]] | None = None,
         sensitivity: float = 0.50,
     ) -> dict[str, Any] | None:
-        import cv2
-        import numpy as np
-
-        h, w = frame_bgr.shape[:2]
-        self._ensure_init(h, w)
-        raw_fg = self._mog.apply(frame_bgr, learningRate=0.015)
-        self._frames_seen += 1
-
-        self._person_history.append((now_ts, list(person_boxes)))
-        while self._person_history and (now_ts - self._person_history[0][0]) > 1.0:
-            self._person_history.popleft()
-
-        # Background warmup guard
-        if self._frames_seen < 25:
+        h, w = gray.shape[:2]
+        self._ensure_mask(h, w)
+        x1, y1, x2, y2 = self._crop
+        gray = gray[y1:y2, x1:x2]
+        if len(self._history) < 4:
+            self._history.append((now_ts, gray))
             return None
 
-        # Strict non-shadow foreground (ignore MOG2 shadow value 127)
-        fg = np.where(raw_fg > 200, 255, 0).astype(np.uint8)
-
-        # Global lighting glitch guard
-        if float((fg > 0).mean()) > 0.20:
-            self._tracks.clear()
-            return None
-
-        if self._mask is not None:
-            fg = cv2.bitwise_and(fg, fg, mask=self._mask)
-
-        # Mask out current person boxes generously
-        for pb in person_boxes:
-            pw = float(pb["x2"]) - float(pb["x1"])
-            ph = float(pb["y2"]) - float(pb["y1"])
-            pad_x = max(0.03, pw * 0.25)
-            pad_top = max(0.02, ph * 0.12)
-            pad_bot = max(0.03, ph * 0.18)
-            px1 = max(0, int((float(pb["x1"]) - pad_x) * w))
-            py1 = max(0, int((float(pb["y1"]) - pad_top) * h))
-            px2 = min(w, int((float(pb["x2"]) + pad_x) * w))
-            py2 = min(h, int((float(pb["y2"]) + pad_bot) * h))
-            fg[py1:py2, px1:px2] = 0
-
-        # Mask out recent person trails (<= 0.8s) to suppress walking ghost blobs
-        recent_persons: list[dict[str, Any]] = []
-        for ts, pbs in self._person_history:
-            if (now_ts - ts) <= 0.8:
-                recent_persons.extend(pbs)
-                for pb in pbs:
-                    pw = float(pb["x2"]) - float(pb["x1"])
-                    ph = float(pb["y2"]) - float(pb["y1"])
-                    pad_x = max(0.02, pw * 0.16)
-                    pad_top = max(0.015, ph * 0.10)
-                    pad_bot = max(0.02, ph * 0.12)
-                    px1 = max(0, int((float(pb["x1"]) - pad_x) * w))
-                    py1 = max(0, int((float(pb["y1"]) - pad_top) * h))
-                    px2 = min(w, int((float(pb["x2"]) + pad_x) * w))
-                    py2 = min(h, int((float(pb["y2"]) + pad_bot) * h))
-                    fg[py1:py2, px1:px2] = 0
-
-        kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-        fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, kernel)
-        contours, _ = cv2.findContours(fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        bg_bgr = self._mog.getBackgroundImage()
-        frame_area = float(w * h)
+        prev_ts = self._history[-1][0]
         zones = ignore_zones or []
-        cands: list[tuple[float, float, dict[str, float], float, float]] = []
-        for cnt in contours:
-            area = cv2.contourArea(cnt)
-            norm_area = area / frame_area
-            if norm_area < 0.0005 or norm_area > 0.035:
-                continue
-            x, y, bw, bh = cv2.boundingRect(cnt)
-            box = {
-                "x1": round(x / w, 4),
-                "y1": round(y / h, 4),
-                "x2": round((x + bw) / w, 4),
-                "y2": round((y + bh) / h, 4),
-            }
-            if zones and box_in_any_polygon(box, zones):
-                continue
-
-            edge_gain = 60.0
-            if bg_bgr is not None and bw > 0 and bh > 0:
-                p_cur = frame_bgr[y : y + bh, x : x + bw]
-                p_bg = bg_bgr[y : y + bh, x : x + bw]
-                cur_ycc = cv2.cvtColor(p_cur, cv2.COLOR_BGR2YCrCb).astype(np.float32)
-                bg_ycc = cv2.cvtColor(p_bg, cv2.COLOR_BGR2YCrCb).astype(np.float32)
-                cur_y = float(cur_ycc[:, :, 0].mean())
-                bg_y = max(1.0, float(bg_ycc[:, :, 0].mean()))
-                luma_ratio = cur_y / bg_y
-                d_cr = float(np.abs(cur_ycc[:, :, 1] - bg_ycc[:, :, 1]).mean())
-                d_cb = float(np.abs(cur_ycc[:, :, 2] - bg_ycc[:, :, 2]).mean())
-                delta_chroma = math.hypot(d_cr, d_cb)
-
-                cur_g = cv2.cvtColor(p_cur, cv2.COLOR_BGR2GRAY)
-                bg_g = cv2.cvtColor(p_bg, cv2.COLOR_BGR2GRAY)
-                cur_mag = cv2.magnitude(
-                    cv2.Sobel(cur_g, cv2.CV_32F, 1, 0, ksize=3),
-                    cv2.Sobel(cur_g, cv2.CV_32F, 0, 1, ksize=3),
-                )
-                bg_mag = cv2.magnitude(
-                    cv2.Sobel(bg_g, cv2.CV_32F, 1, 0, ksize=3),
-                    cv2.Sobel(bg_g, cv2.CV_32F, 0, 1, ksize=3),
-                )
-                edge_gain = float(np.abs(cur_mag - bg_mag).mean())
-
-                if self.is_shadow_or_reflection(
-                    luma_ratio=luma_ratio,
-                    delta_chroma=delta_chroma,
-                    edge_gain=edge_gain,
-                ):
-                    continue
-
-            cx, cy = box_center(box)
-            cands.append((cx, cy, box, norm_area, edge_gain))
-
-        unmatched_t = set(self._tracks.keys())
-        unmatched_c = set(range(len(cands)))
-        pairs: list[tuple[float, int, int]] = []
-        for tid in unmatched_t:
-            tr = self._tracks[tid]
-            if not tr.points:
-                continue
-            _, px, py, _, prev_area, _ = tr.points[-1]
-            for ci, (cx, cy, _, norm_area, _) in enumerate(cands):
-                dx = cx - px
-                dy = cy - py
-                dist = math.hypot(dx, dy)
-                area_ratio = norm_area / max(prev_area, 1e-6)
-                if dist <= 0.18 and dy >= -0.015 and 0.25 <= area_ratio <= 4.0:
-                    pairs.append((-dist, tid, ci))
-        pairs.sort(key=lambda x: x[0], reverse=True)
-        emitted: dict[str, Any] | None = None
-
-        matched_t: set[int] = set()
-        for _, tid, ci in pairs:
-            if tid in matched_t or ci not in unmatched_c:
-                continue
-            matched_t.add(tid)
-            unmatched_t.discard(tid)
-            unmatched_c.discard(ci)
-            tr = self._tracks[tid]
-            cx, cy, box, norm_area, edge_gain = cands[ci]
-            _, _, py, _, _, _ = tr.points[-1]
-            if cy > py + 0.015:
-                tr.down_streak += 1
+        open_tracks: list[_DropTrack] = []
+        boxes = [b for b in self._moving_boxes(gray, person_boxes) if not box_in_any_polygon(b, zones)]
+        used: set[int] = set()
+        for tr in self._tracks:
+            last_ts, lx, ly, _ = tr.points[-1]
+            best, best_dist = -1, 0.18
+            for i, b in enumerate(boxes):
+                cx, cy = box_center(b)
+                dist = math.hypot(cx - lx, cy - ly)
+                if i not in used and cy >= ly - 0.005 and dist < best_dist:
+                    best, best_dist = i, dist
+            if best >= 0:
+                used.add(best)
+                tr.points.append((prev_ts, *box_center(boxes[best]), boxes[best]))
+            if (now_ts - last_ts) > self.TRACK_GAP_SEC or (tr.points[-1][0] - tr.points[0][0]) > self.MAX_TRACK_SEC:
+                ok, meta = self.evaluate_fall(tr.points, sensitivity)
+                if ok:
+                    self._pending.append(_PendingLanding(tr, meta))
             else:
-                tr.down_streak = max(0, tr.down_streak - 1)
-            tr.points.append((now_ts, cx, cy, box, norm_area, edge_gain))
-            tr.misses = 0
+                open_tracks.append(tr)
+        before = self._history[0][1]
+        for i, b in enumerate(boxes):
+            cx, cy = box_center(b)
+            on_desk = point_in_polygon(cx, cy, self.polygon) or point_in_polygon(cx, cy - self.EDGE_MARGIN, self.polygon)
+            if i not in used and on_desk:
+                open_tracks.append(_DropTrack([(prev_ts, cx, cy, b)], before))
+        self._tracks = open_tracks
 
-            if (
-                emitted is None
-                and not tr.alerted
-                and (now_ts - self._last_alert_ts) >= 5.0
-            ):
-                start_box = tr.points[0][3]
-                end_box = tr.points[-1][3]
-                near_corridor = self._box_in_person_corridor(start_box, recent_persons) or self._box_in_person_corridor(
-                    end_box, recent_persons
-                )
-                passed, meta = self.evaluate_drop_track(
-                    points=list(tr.points),
-                    down_streak=tr.down_streak,
-                    sensitivity=sensitivity,
-                    near_person_corridor=near_corridor,
-                )
-                if passed:
-                    tr.alerted = True
-                    self._last_alert_ts = now_ts
-                    total_dy = float(meta["total_dy"])
-                    vel = float(meta["velocity"])
-                    conf = min(0.90, 0.50 + total_dy * 3.0)
-                    emitted = {
-                        "alert_type": "desk_drop",
-                        "severity": "warning",
-                        "title": f"{self.zone_name}物品疑似跌落",
-                        "summary": f"检测到非人体目标垂直快速下落（位移 {total_dy * 100:.1f}% 画面高度，速度 {vel:.2f}/s）",
-                        "confidence": round(conf, 3),
-                        "zone_name": self.zone_name,
-                        "bbox": [end_box],
-                        "meta": meta,
-                    }
+        self._history.append((now_ts, gray))
+        while len(self._history) > 4 and (now_ts - self._history[0][0]) > 0.6:
+            self._history.popleft()
 
-        for ci in unmatched_c:
-            cx, cy, box, norm_area, edge_gain = cands[ci]
-            tid = self._next_id
-            self._next_id += 1
-            tr = _DropTrack(track_id=tid)
-            tr.points.append((now_ts, cx, cy, box, norm_area, edge_gain))
-            self._tracks[tid] = tr
-
-        for tid in list(unmatched_t):
-            tr = self._tracks[tid]
-            tr.misses += 1
-            if tr.misses >= 3 or (tr.points and (now_ts - tr.points[-1][0]) > 1.2):
-                del self._tracks[tid]
-
-        return emitted
+        waiting: list[_PendingLanding] = []
+        event: dict[str, Any] | None = None
+        for p in self._pending:
+            since = now_ts - p.track.points[-1][0]
+            if since >= self.SETTLE_SEC:
+                p.after.append(gray)
+            if since < self.VERIFY_SEC:
+                waiting.append(p)
+                continue
+            change = self._landing_change(p, person_boxes)
+            if event is not None or change < self.MIN_LANDING_CHANGE or (now_ts - self._last_alert_ts) < self.REPEAT_SEC:
+                continue
+            self._last_alert_ts = now_ts
+            dy = float(p.meta["total_dy"])
+            event = {
+                "alert_type": "desk_drop",
+                "severity": "warning",
+                "title": f"{self.zone_name}物品疑似跌落",
+                "summary": f"物品加速下落 {dy * 100:.0f}% 画面高度后停在落点",
+                "confidence": round(min(0.95, 0.5 + dy + change / 200.0), 3),
+                "zone_name": self.zone_name,
+                "bbox": [{k: round(v, 4) for k, v in p.track.points[-1][3].items()}],
+                "meta": {**p.meta, "landing_change": round(change, 1)},
+            }
+        self._pending = waiting
+        return event
 
 
 # ------------------------------------------------------------------
@@ -908,6 +824,8 @@ class SafetyMonitorWorker:
     SUB_W = 768
     SUB_H = 432
     FRAME_BYTES = SUB_W * SUB_H * 3
+    CHANGE_LAG_SEC = 2.0
+    CHANNEL_REFRESH_SEC = 5.0
 
     def __init__(
         self,
@@ -1104,7 +1022,7 @@ class SafetyMonitorWorker:
             self.events.publish("safety_alert_update", updated)
 
     def _overlaps_yolo_person(self, frame_bgr, boxes: list[dict[str, Any]]) -> bool:
-        """Secondary person-overlap verification via PeopleDetector before emitting object-drop alerts."""
+        """Second person check via PeopleDetector before emitting trophy or drop alerts."""
         if not boxes or self.people_detector is None or not getattr(self.people_detector, "loaded", False):
             return False
         try:
@@ -1129,6 +1047,12 @@ class SafetyMonitorWorker:
         import cv2
         import numpy as np
 
+        def desk_watched(cfg: dict[str, Any]) -> bool:
+            zones = (cfg.get("channel_zones") or {}).get(str(channel_id)) or {}
+            return bool(cfg.get("desk_drop_enabled", True)) and any(
+                z.get("kind") == "desk" for z in zones.get("watch_zones") or []
+            )
+
         fire_filter = FireSmokeTemporalFilter()
         fall_tracker = PersonFallTracker()
         trophy_watchers: dict[str, TrophyRackWatcher] = {}
@@ -1136,6 +1060,11 @@ class SafetyMonitorWorker:
         reset_ev = self._reset_flags.setdefault(channel_id, threading.Event())
 
         while not self._stop_event.is_set() and not ch_stop.is_set():
+            with self._cfg_lock:
+                high_fps = desk_watched(self._cfg)
+            # A fall from desk height lasts ~0.4 s; the base rate would see only two frames of it
+            fps = self.settings.safety_desk_fps if high_fps else self.settings.safety_fps
+            restart_for_config = False
             rtsp_url = self.nvr.build_live_rtsp_url(channel_id, substream=True)
             cmd = [
                 "ffmpeg",
@@ -1152,7 +1081,7 @@ class SafetyMonitorWorker:
                 rtsp_url,
                 "-an",
                 "-vf",
-                f"fps={self.settings.safety_fps},scale={self.SUB_W}:{self.SUB_H}",
+                f"fps={fps},scale={self.SUB_W}:{self.SUB_H}",
                 "-pix_fmt",
                 "bgr24",
                 "-f",
@@ -1160,7 +1089,11 @@ class SafetyMonitorWorker:
                 "pipe:1",
             ]
             proc: subprocess.Popen[bytes] | None = None
-            prev_gray = None
+            # Recent frames for motion (~0.2 s back) and for change inside fire/smoke boxes (~2 s back)
+            recent_gray: deque[tuple[float, Any]] = deque()
+            past_gray: deque[tuple[float, Any]] = deque()
+            person_ignores: list[list[list[float]]] = []
+            last_channel_ts = -1e9
             last_fire_ts = 0.0
             last_pose_ts = 0.0
             last_person_boxes: list[dict[str, Any]] = []
@@ -1208,18 +1141,29 @@ class SafetyMonitorWorker:
 
                     with self._cfg_lock:
                         cfg = dict(self._cfg)
+                    if desk_watched(cfg) != high_fps:
+                        restart_for_config = True
+                        break
                     ch_zones_map = cfg.get("channel_zones") or {}
                     ch_zones = ch_zones_map.get(str(channel_id)) or {}
                     fire_ignores = ch_zones.get("fire_ignore_zones") or []
                     watch_zones = ch_zones.get("watch_zones") or []
-                    ch_row = self.db.get_channel(channel_id)
-                    person_ignores = (ch_row.get("ignore_zones") if ch_row else None) or []
+                    if (now_ts - last_channel_ts) >= self.CHANNEL_REFRESH_SEC:
+                        last_channel_ts = now_ts
+                        ch_row = self.db.get_channel(channel_id)
+                        person_ignores = (ch_row.get("ignore_zones") if ch_row else None) or []
 
                     # Motion gating for GPU savings on quiet frames
-                    motion_mean = 99.0
-                    if prev_gray is not None:
-                        motion_mean = float(cv2.absdiff(gray, prev_gray).mean())
+                    while len(recent_gray) > 1 and (now_ts - recent_gray[1][0]) >= 0.19:
+                        recent_gray.popleft()
+                    motion_mean = float(cv2.absdiff(gray, recent_gray[0][1]).mean()) if recent_gray else 99.0
+                    recent_gray.append((now_ts, gray))
                     is_calm = motion_mean < 1.8
+
+                    while len(past_gray) > 1 and (now_ts - past_gray[1][0]) >= self.CHANGE_LAG_SEC:
+                        past_gray.popleft()
+                    if not past_gray or (now_ts - past_gray[-1][0]) >= 0.5:
+                        past_gray.append((now_ts, gray))
 
                     # 1. Fire / Smoke detection
                     fire_interval = (
@@ -1231,31 +1175,25 @@ class SafetyMonitorWorker:
                         cfg.get("fire_enabled", True)
                         and self.fire_detector.loaded
                         and (now_ts - last_fire_ts) >= fire_interval
+                        and (now_ts - past_gray[0][0]) >= self.CHANGE_LAG_SEC
                     ):
                         last_fire_ts = now_ts
-                        raw_fire = self.fire_detector.detect_bgr(
-                            frame,
-                            fire_conf=float(cfg.get("fire_conf", 0.45)),
-                            smoke_conf=float(cfg.get("smoke_conf", 0.42)),
+                        change = cv2.absdiff(
+                            cv2.GaussianBlur(gray, (5, 5), 0), cv2.GaussianBlur(past_gray[0][1], (5, 5), 0)
                         )
-
-                        def _box_diff(box: dict[str, Any]) -> float:
-                            if prev_gray is None:
-                                return 0.0
-                            x1 = max(0, int(float(box["x1"]) * self.SUB_W))
-                            y1 = max(0, int(float(box["y1"]) * self.SUB_H))
-                            x2 = min(self.SUB_W, int(float(box["x2"]) * self.SUB_W))
-                            y2 = min(self.SUB_H, int(float(box["y2"]) * self.SUB_H))
-                            if x2 <= x1 or y2 <= y1:
-                                return 0.0
-                            return float(cv2.absdiff(gray[y1:y2, x1:x2], prev_gray[y1:y2, x1:x2]).mean())
-
+                        # Exposure or day/night switches shift the whole picture, not just one box
+                        change = cv2.subtract(change, float(np.percentile(change, 25)))
                         for alert_ev in fire_filter.update(
-                            raw_fire,
+                            self.fire_detector.detect_changing(
+                                frame,
+                                change,
+                                fire_conf=float(cfg["fire_conf"]),
+                                smoke_conf=float(cfg["smoke_conf"]),
+                                person_boxes=last_person_boxes,
+                            ),
                             now_ts=now_ts,
                             fire_ignore_zones=fire_ignores,
-                            confirm_frames=int(cfg.get("fire_confirm_frames", 4)),
-                            frame_diff_fn=_box_diff,
+                            confirm_frames=int(cfg["fire_confirm_frames"]),
                         ):
                             self._emit_alert(channel_id, frame, alert_ev, cfg)
 
@@ -1269,7 +1207,7 @@ class SafetyMonitorWorker:
                         cfg.get("fall_enabled", True) or watch_active
                     ) and (
                         (now_ts - last_pose_ts) >= pose_interval
-                        or (watch_active and motion_mean >= 1.0)
+                        or (watch_active and motion_mean >= 1.0 and (now_ts - last_pose_ts) >= 0.19)
                     )
                     if need_pose:
                         last_pose_ts = now_ts
@@ -1299,7 +1237,7 @@ class SafetyMonitorWorker:
                                 watcher = TrophyRackWatcher(str(z.get("name") or "奖杯/展架区"), z["points"])
                                 trophy_watchers[key] = watcher
                             ev = watcher.update(
-                                frame,
+                                gray,
                                 now_ts=now_ts,
                                 person_boxes=last_person_boxes,
                                 sensitivity=float(cfg.get("trophy_sensitivity", 0.55)),
@@ -1325,7 +1263,7 @@ class SafetyMonitorWorker:
                                 watcher = DeskDropWatcher(str(z.get("name") or "桌面守护区"), z["points"])
                                 desk_watchers[key] = watcher
                             ev = watcher.update(
-                                frame,
+                                gray,
                                 now_ts=now_ts,
                                 person_boxes=last_person_boxes,
                                 ignore_zones=person_ignores,
@@ -1339,8 +1277,6 @@ class SafetyMonitorWorker:
                     for k in list(desk_watchers.keys()):
                         if k not in active_desk_keys:
                             desk_watchers.pop(k, None)
-
-                    prev_gray = gray
             except Exception as exc:
                 err_txt = _redact(str(exc))
                 logger.warning("Safety worker D%s error: %s", channel_id, err_txt)
@@ -1365,5 +1301,5 @@ class SafetyMonitorWorker:
                             "last_error": err,
                         }
 
-            if not self._stop_event.is_set() and not ch_stop.is_set():
+            if not restart_for_config and not self._stop_event.is_set() and not ch_stop.is_set():
                 ch_stop.wait(timeout=3.0)

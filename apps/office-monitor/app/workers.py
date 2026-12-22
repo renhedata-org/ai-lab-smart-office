@@ -953,11 +953,11 @@ class MonitorOrchestrator:
 
     def _process_speech_job(self, job: _PendingSpeechJob) -> None:
         try:
-            text, rms, wav_bytes = self.asr.transcribe_samples(job.samples, 16000)
-            if not text:
+            result = self.asr.transcribe_samples(job.samples, 16000)
+            if not result.text:
                 return
             audio_path = self._save_speech_clip(
-                job.start_dt.strftime("%Y-%m-%d"), job.channel_id, job.start_dt, wav_bytes
+                job.start_dt.strftime("%Y-%m-%d"), job.channel_id, job.start_dt, result.wav_bytes
             )
             ch_info = self.db.get_channel(job.channel_id)
             ch_name = ch_info["name"] if ch_info else job.channel_name
@@ -968,10 +968,11 @@ class MonitorOrchestrator:
                 start_time=job.start_dt.isoformat(timespec="seconds"),
                 end_time=job.end_dt.isoformat(timespec="seconds"),
                 duration_sec=job.duration_sec,
-                text=text,
+                text=result.text,
                 source=job.source,
-                audio_rms=rms,
+                audio_rms=result.raw_rms,
                 audio_path=audio_path,
+                confidence=result.confidence,
             )
             now_iso = datetime.now(self.settings.tz).isoformat(timespec="seconds")
             self.audio_status[job.channel_id] = {
@@ -1396,12 +1397,12 @@ class MonitorOrchestrator:
                 continue
             dur_s = float(seg_samples.size) / 16000.0
             speech_end_dt = speech_start_dt + timedelta(seconds=dur_s)
-            text, rms, wav_bytes = self.asr.transcribe_samples(seg_samples, 16000)
-            if not text:
+            result = self.asr.transcribe_samples(seg_samples, 16000)
+            if not result.text:
                 continue
             speech_sec += dur_s
             audio_path = self._save_speech_clip(
-                speech_start_dt.strftime("%Y-%m-%d"), channel_id, speech_start_dt, wav_bytes
+                speech_start_dt.strftime("%Y-%m-%d"), channel_id, speech_start_dt, result.wav_bytes
             )
             row = self.db.insert_transcript_dedup(
                 channel_id=channel_id,
@@ -1410,10 +1411,11 @@ class MonitorOrchestrator:
                 start_time=speech_start_dt.isoformat(timespec="seconds"),
                 end_time=speech_end_dt.isoformat(timespec="seconds"),
                 duration_sec=dur_s,
-                text=text,
+                text=result.text,
                 source=source,
-                audio_rms=rms,
+                audio_rms=result.raw_rms,
                 audio_path=audio_path,
+                confidence=result.confidence,
             )
             if row:
                 added += 1

@@ -58,6 +58,9 @@ interface SafetyPanelProps {
   date: string;
   channels: ChannelItem[];
   refreshSignal: number;
+  /** Alert opened from a push notification link. */
+  linkedAlertId: number | null;
+  onLinkedAlertOpened: () => void;
   onJumpToVideo: (channelId: number, isoTime: string) => void;
   onToast: ToastFn;
   onStatsChange?: (stats: { todayTotal: number; todayOpen: number }) => void;
@@ -91,6 +94,8 @@ export function SafetyPanel({
   date,
   channels,
   refreshSignal,
+  linkedAlertId,
+  onLinkedAlertOpened,
   onJumpToVideo,
   onToast,
   onStatsChange,
@@ -140,6 +145,15 @@ export function SafetyPanel({
     loadOverview(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [typeFilter, statusFilter, channelFilter, refreshSignal]);
+
+  useEffect(() => {
+    if (linkedAlertId === null) return;
+    api
+      .safetyAlert(linkedAlertId)
+      .then(setPreviewAlert)
+      .catch((err) => onToast(err instanceof Error ? err.message : "打开预警失败", "error"))
+      .finally(onLinkedAlertOpened);
+  }, [linkedAlertId, onLinkedAlertOpened, onToast]);
 
   const updateDraft = useCallback((patch: Partial<SafetyConfig>) => {
     setConfigDraft((prev) => (prev ? { ...prev, ...patch } : prev));
@@ -248,6 +262,18 @@ export function SafetyPanel({
     }
   };
 
+  const handleResolveAll = async (status: SafetyAlertStatus) => {
+    const open = (overview?.alerts ?? []).filter((a) => a.status === "open");
+    try {
+      await Promise.all(open.map((a) => api.patchSafetyAlert(a.id, status)));
+      onToast(`已将 ${open.length} 条${status === "acknowledged" ? "确认处理" : "标记为误报"}`, "success");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "更新状态失败", "error");
+    } finally {
+      loadOverview(true);
+    }
+  };
+
   const handleDeleteAlert = async (alertId: number) => {
     try {
       await api.deleteSafetyAlert(alertId);
@@ -276,6 +302,7 @@ export function SafetyPanel({
 
   const workerStatus = overview?.status;
   const alerts = overview?.alerts ?? [];
+  const openCount = alerts.filter((a) => a.status === "open").length;
   const envDefaults = configDraft?.env_defaults ?? overview?.config.env_defaults;
   const barkConfigured = Boolean(
     configDraft?.bark_device_key?.trim() ||
@@ -292,7 +319,9 @@ export function SafetyPanel({
           <CardContent className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between text-xs text-muted-foreground">
               <span>今日预警</span>
-              <ShieldAlert className="size-4 text-destructive" />
+              <ShieldAlert
+                className={cn("size-4", overview?.today_open ? "text-destructive" : "text-muted-foreground")}
+              />
             </div>
             <div className="flex items-baseline gap-2 tabular-nums">
               <span className="text-3xl font-semibold tracking-tight">
@@ -433,6 +462,30 @@ export function SafetyPanel({
               >
                 清除通道筛选 D{channelFilter}
               </Button>
+            )}
+
+            {openCount > 1 && (
+              <div className="ml-auto flex items-center gap-1.5">
+                <span className="text-xs text-muted-foreground tabular-nums">{openCount} 条待处理</span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => handleResolveAll("acknowledged")}
+                  className="h-7 px-2.5 text-xs"
+                >
+                  全部确认
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => handleResolveAll("false_positive")}
+                  className="h-7 px-2.5 text-xs"
+                >
+                  全部误报
+                </Button>
+              </div>
             )}
           </div>
 
@@ -632,6 +685,18 @@ export function SafetyPanel({
                     })}
                   </div>
 
+                  <InlineSlider
+                    label="同一通道同类告警的最短间隔"
+                    min={10}
+                    max={300}
+                    step={10}
+                    value={configDraft.cooldown_sec}
+                    onValueChange={(v) => updateDraft({ cooldown_sec: Math.round(v) })}
+                    format={(v) => `${Math.round(v)} 秒`}
+                    showTicks={false}
+                    className="bg-muted"
+                  />
+
                   <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                     {/* Fire/Smoke */}
                     <div className="space-y-2.5 rounded-xl bg-muted p-3">
@@ -650,7 +715,7 @@ export function SafetyPanel({
                       <InlineSlider
                         label="明火置信度"
                         min={0.2}
-                        max={0.85}
+                        max={0.6}
                         step={0.01}
                         value={configDraft.fire_conf}
                         onValueChange={(v) => updateDraft({ fire_conf: Math.round(v * 100) / 100 })}
@@ -660,8 +725,8 @@ export function SafetyPanel({
                       />
                       <InlineSlider
                         label="烟雾置信度"
-                        min={0.2}
-                        max={0.85}
+                        min={0.3}
+                        max={0.7}
                         step={0.01}
                         value={configDraft.smoke_conf}
                         onValueChange={(v) => updateDraft({ smoke_conf: Math.round(v * 100) / 100 })}
@@ -670,16 +735,19 @@ export function SafetyPanel({
                         className="bg-background"
                       />
                       <InlineSlider
-                        label="确认帧数"
+                        label="确认次数"
                         min={2}
-                        max={10}
+                        max={6}
                         step={1}
                         value={configDraft.fire_confirm_frames}
                         onValueChange={(v) => updateDraft({ fire_confirm_frames: Math.round(v) })}
-                        format={(v) => `${Math.round(v)} 帧`}
+                        format={(v) => `${Math.round(v)} 次`}
                         showTicks={false}
                         className="bg-background"
                       />
+                      <p className="text-[11px] text-muted-foreground">
+                        只有画面持续变化的目标才会告警，静止的反光和橙色物品已自动排除。建议保持默认值，调高会漏报真实火情；固定误报请画防火屏蔽区。
+                      </p>
                     </div>
 
                     {/* Person Fall */}
@@ -718,17 +786,9 @@ export function SafetyPanel({
                         showTicks={false}
                         className="bg-background"
                       />
-                      <InlineSlider
-                        label="同类告警冷却"
-                        min={10}
-                        max={300}
-                        step={10}
-                        value={configDraft.cooldown_sec}
-                        onValueChange={(v) => updateDraft({ cooldown_sec: Math.round(v) })}
-                        format={(v) => `${Math.round(v)} 秒`}
-                        showTicks={false}
-                        className="bg-background"
-                      />
+                      <p className="text-[11px] text-muted-foreground">
+                        倒地的人姿态分通常偏低，置信度调得过高会漏报。
+                      </p>
                     </div>
 
                     {/* Trophy */}
@@ -757,7 +817,7 @@ export function SafetyPanel({
                         className="bg-background"
                       />
                       <p className="text-[11px] text-muted-foreground">
-                        已预设 D2 右侧奖牌/奖杯展示架；有人经过时自动冻结基线避免误报。
+                        物品缺失或倾倒持续 6 秒后告警；开关灯、反光变化和有人经过不会触发。
                       </p>
                     </div>
 
@@ -787,7 +847,7 @@ export function SafetyPanel({
                         className="bg-background"
                       />
                       <p className="text-[11px] text-muted-foreground">
-                        自动排除人体框，重点识别杯子、盒子、摆件等中等以上物体快速坠落。
+                        物体加速下落并停在落点才告警。画面中很小或与地面颜色接近的物品可能漏检。
                       </p>
                     </div>
                   </div>
@@ -1017,7 +1077,37 @@ export function SafetyPanel({
                   className="max-h-[70vh] w-full rounded-xl bg-muted object-contain"
                 />
               )}
-              {previewAlert.summary && <p className="text-xs text-muted-foreground">{previewAlert.summary}</p>}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs text-muted-foreground">{previewAlert.summary}</p>
+                {previewAlert.status === "open" && (
+                  <div className="flex gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        handleAlertStatus(previewAlert.id, "acknowledged");
+                        setPreviewAlert(null);
+                      }}
+                    >
+                      <CheckCircle2 className="size-3.5 text-success" />
+                      确认
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        handleAlertStatus(previewAlert.id, "false_positive");
+                        setPreviewAlert(null);
+                      }}
+                    >
+                      <XCircle className="size-3.5" />
+                      误报
+                    </Button>
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </CenterMorphModalContent>

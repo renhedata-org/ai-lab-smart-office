@@ -30,7 +30,7 @@ const MODE_META: Record<
     short: "奖杯架",
     stroke: "stroke-amber-500",
     fill: "fill-amber-500/20",
-    hint: "静态基线比对 + 下坠联动（适用于 D2 奖牌/奖杯展示架）",
+    hint: "物品缺失或倾倒持续 6 秒后告警，自动适应灯光变化（适用于 D2 奖牌/奖杯展示架）",
   },
   desk: {
     label: "桌面/台面守护区",

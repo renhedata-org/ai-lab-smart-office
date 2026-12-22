@@ -38,11 +38,19 @@ RUN mkdir -p /app/models/face /app/models/reid \
     && curl -fsSL -L "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolo11s-pose.pt" \
        -o /tmp/yolo11s-pose.pt \
     && python3 -c "from ultralytics import YOLO; m = YOLO('/tmp/yolo11s-pose.pt'); out = m.export(format='onnx', imgsz=640, dynamic=True); import shutil; shutil.move(str(out), '/app/models/yolo11s-pose.onnx')" \
-    && rm -f /tmp/yolo11s-pose.pt \
-    && curl -fsSL -L "https://huggingface.co/rabahdev/fire-smoke-yolov8n/resolve/main/best.pt" \
-       -o /tmp/fire_smoke.pt \
-    && python3 -c "import json, shutil; from ultralytics import YOLO; m = YOLO('/tmp/fire_smoke.pt'); json.dump({str(k): str(v) for k, v in m.names.items()}, open('/app/models/fire_smoke_classes.json', 'w', encoding='utf-8'), ensure_ascii=False); out = m.export(format='onnx', imgsz=640, dynamic=True); shutil.move(str(out), '/app/models/fire_smoke.onnx')" \
-    && rm -f /tmp/fire_smoke.pt
+    && rm -f /tmp/yolo11s-pose.pt
+
+# Fire/smoke detector: YOLOX-tiny trained on D-Fire (Apache-2.0)
+RUN curl -fsSL -L "https://github.com/PacifAIst/survany/releases/download/fire-smoke-yolox-tiny-v1/fire_smoke_yolox_tiny.onnx" \
+       -o /app/models/fire_smoke_yolox_tiny.onnx \
+    && echo "808ce9b61dcc389758893cefd178d12ca60c9dfc0367695a0e1781c260757912  /app/models/fire_smoke_yolox_tiny.onnx" | sha256sum -c -
+
+# SenseVoice: second recognizer that rates how trustworthy each transcript is
+RUN mkdir -p /app/models/sense_voice \
+    && curl -fsSL -L "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2" \
+       -o /tmp/sense_voice.tar.bz2 \
+    && python3 -c "import tarfile; t = tarfile.open('/tmp/sense_voice.tar.bz2'); [open('/app/models/sense_voice/' + m.name.rsplit('/', 1)[-1], 'wb').write(t.extractfile(m).read()) for m in t if m.name.endswith(('/model.int8.onnx', '/tokens.txt', '/LICENSE'))]" \
+    && rm -f /tmp/sense_voice.tar.bz2
 
 RUN curl -fsSL -L "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_s.zip" -o /tmp/buffalo_s.zip \
     && curl -fsSL -L "https://github.com/deepinsight/insightface/releases/download/v0.7/buffalo_l.zip" -o /tmp/buffalo_l.zip \

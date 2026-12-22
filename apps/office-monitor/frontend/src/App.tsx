@@ -399,6 +399,11 @@ export default function App() {
     }
     return "overview";
   });
+  // Push notifications link to ?section=safety&alert=<id>
+  const [linkedAlertId, setLinkedAlertId] = useState<number | null>(() => {
+    const id = Number(new URLSearchParams(window.location.search).get("alert"));
+    return Number.isInteger(id) && id > 0 ? id : null;
+  });
   const [selectedDate, setSelectedDate] = useState("");
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [sseOnline, setSseOnline] = useState(false);
@@ -658,6 +663,11 @@ export default function App() {
     setAuthState("unauth");
   };
 
+  const handleLinkedAlertOpened = useCallback(() => {
+    setLinkedAlertId(null);
+    window.history.replaceState(null, "", window.location.pathname);
+  }, []);
+
   const handleJumpToVideo = useCallback(
     (channelId: number, isoTime?: string) => {
       const parsed = parseIsoToDateAndSec(isoTime);
@@ -887,6 +897,8 @@ export default function App() {
               date={dashboard.date}
               channels={dashboard.channels}
               refreshSignal={safetyRefreshSignal}
+              linkedAlertId={linkedAlertId}
+              onLinkedAlertOpened={handleLinkedAlertOpened}
               onJumpToVideo={handleJumpToVideo}
               onToast={notify}
               onStatsChange={({ todayTotal, todayOpen }) =>
@@ -910,6 +922,7 @@ export default function App() {
               channels={dashboard.channels}
               summary={dashboard.latest_summary}
               transcripts={dashboard.transcripts}
+              transcriptCount={dashboard.transcript_count}
               onSummaryUpdated={(s) =>
                 setDashboard((prev) => (prev ? { ...prev, latest_summary: s } : prev))
               }

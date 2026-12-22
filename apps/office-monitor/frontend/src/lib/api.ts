@@ -91,7 +91,9 @@ export interface TranscriptItem {
   audio_path: string;
   has_audio: boolean;
   audio_url: string;
-  present_persons?: Array<{ person_id: number; name: string; avatar_url: string }>;
+  /** Agreement with a second recognizer (0-1); null for rows transcribed without one. */
+  confidence: number | null;
+  present_persons?: Array<{ person_id: number; name: string; is_known: boolean; avatar_url: string }>;
   created_at: string;
 }
 
@@ -528,11 +530,12 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(patch),
     }),
-  transcripts: (params: { date?: string; channel_id?: string; q?: string }) => {
+  transcripts: (params: { date?: string; channel_id?: string; q?: string; limit?: number }) => {
     const qs = new URLSearchParams();
     if (params.date) qs.set("date", params.date);
     if (params.channel_id) qs.set("channel_id", params.channel_id);
     if (params.q) qs.set("q", params.q);
+    if (params.limit) qs.set("limit", String(params.limit));
     return requestJson<{ date: string; total: number; items: TranscriptItem[] }>(
       `/api/transcripts?${qs.toString()}`,
     );
@@ -681,6 +684,7 @@ export const api = {
     requestJson<{ ok: boolean; channel_id: number }>(`/api/safety/reset-baseline/${channelId}`, {
       method: "POST",
     }),
+  safetyAlert: (alertId: number) => requestJson<SafetyAlertItem>(`/api/safety/alerts/${alertId}`),
   patchSafetyAlert: (alertId: number, status: SafetyAlertStatus) =>
     requestJson<SafetyAlertItem>(`/api/safety/alerts/${alertId}`, {
       method: "PATCH",

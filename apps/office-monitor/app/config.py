@@ -57,6 +57,8 @@ class Settings(BaseSettings):
 
     safety_enabled: bool = Field(default=True)
     safety_fps: int = Field(default=5, ge=1, le=10)
+    # Channels with a desk zone run faster: a fall from desk height lasts only ~0.4 s
+    safety_desk_fps: int = Field(default=12, ge=5, le=25)
     safety_fire_interval_sec: float = Field(default=1.0, ge=0.2, le=10.0)
     safety_pose_interval_sec: float = Field(default=0.35, ge=0.1, le=2.0)
 

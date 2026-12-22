@@ -1,4 +1,4 @@
-"""Silero VAD segmentation + external FunASR-Nano HTTP transcription client."""
+"""Silero VAD segmentation, external FunASR-Nano transcription, and local SenseVoice cross-checking."""
 
 from __future__ import annotations
 
@@ -7,6 +7,8 @@ import logging
 import re
 import threading
 import wave
+from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +127,54 @@ def clean_asr_text(
     return cleaned
 
 
+def text_agreement(a: str, b: str) -> float:
+    """Share of matching characters between two transcripts, ignoring punctuation (0 = unrelated, 1 = equal)."""
+    na = _NON_WORD_RE.sub("", a).lower()
+    nb = _NON_WORD_RE.sub("", b).lower()
+    if not na or not nb:
+        return 0.0
+    return round(SequenceMatcher(None, na, nb, autojunk=False).ratio(), 3)
+
+
+@dataclass(frozen=True)
+class Transcription:
+    text: str = ""
+    raw_rms: float = 0.0
+    wav_bytes: bytes = b""
+    # Agreement with an independent recognizer; None when that model is not installed
+    confidence: float | None = None
+
+
+class TranscriptVerifier:
+    """Second recognizer (SenseVoice, CPU) used only to judge how far a transcript can be trusted.
+
+    FunASR-Nano is a language model: on far-field audio it writes fluent sentences nobody said. An
+    unrelated model rarely invents the same one, so agreement separates real speech from invention.
+    """
+
+    def __init__(self, models_dir: Path) -> None:
+        self._recognizer: sherpa_onnx.OfflineRecognizer | None = None
+        model_dir = models_dir / "sense_voice"
+        if not (model_dir / "model.int8.onnx").exists():
+            logger.warning("SenseVoice model not found in %s; transcripts get no confidence", model_dir)
+            return
+        self._recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            model=str(model_dir / "model.int8.onnx"),
+            tokens=str(model_dir / "tokens.txt"),
+            language="zh",
+            num_threads=2,
+        )
+        logger.info("Loaded SenseVoice transcript verifier")
+
+    def confidence(self, text: str, samples: np.ndarray, sample_rate: int) -> float | None:
+        if self._recognizer is None:
+            return None
+        stream = self._recognizer.create_stream()
+        stream.accept_waveform(sample_rate, samples)
+        self._recognizer.decode_stream(stream)
+        return text_agreement(text, stream.result.text)
+
+
 def pcm_float32_to_wav_bytes(samples: np.ndarray, sample_rate: int = 16000) -> bytes:
     """Encode float32 [-1, 1] mono PCM samples into 16-bit PCM WAV bytes."""
     clipped = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
@@ -167,6 +217,7 @@ class ASREngine:
         self.min_rms = min_rms
         self.vad_gain = vad_gain
         self._sem = threading.Semaphore(max(1, max_concurrency))
+        self._verifier = TranscriptVerifier(models_dir)
         self.vad_model_path = models_dir / "silero_vad.onnx"
         self.loaded = self.vad_model_path.exists()
         self.load_error = "" if self.loaded else f"Missing Silero VAD model: {self.vad_model_path}"
@@ -240,23 +291,23 @@ class ASREngine:
         sample_rate: int = 16000,
         *,
         min_peak: float = 0.055,
-    ) -> tuple[str, float, bytes]:
-        """Linearly normalize speech segment, encode WAV, and transcribe via FunASR-Nano.
+    ) -> Transcription:
+        """Linearly normalize speech segment, transcribe via FunASR-Nano, and rate the result.
 
-        Returns (clean_text, raw_rms, wav_bytes). wav_bytes is b"" when skipped/empty.
+        ``text`` is empty when the segment was skipped or nothing usable was recognized.
         """
         if not self.loaded:
             raise RuntimeError(self.load_error or "VAD model is not loaded")
         arr = np.asarray(samples, dtype=np.float32)
         if arr.size < int(sample_rate * 0.4):
-            return "", 0.0, b""
+            return Transcription()
         if not np.all(np.isfinite(arr)):
-            return "", 0.0, b""
+            return Transcription()
 
         raw_peak = float(np.max(np.abs(arr)))
         raw_rms = float(np.sqrt(np.mean(np.square(arr, dtype=np.float64))))
         if not np.isfinite(raw_rms) or raw_rms < self.min_rms or raw_peak < min_peak or raw_rms > 1.0:
-            return "", 0.0, b""
+            return Transcription()
 
         norm_arr = normalize_speech_pcm(arr)
         wav_bytes = pcm_float32_to_wav_bytes(norm_arr, sample_rate=sample_rate)
@@ -264,5 +315,5 @@ class ASREngine:
         dur_sec = float(arr.size) / float(sample_rate)
         text = clean_asr_text(raw_text, duration_sec=dur_sec, raw_rms=raw_rms)
         if not text:
-            return "", raw_rms, b""
-        return text, raw_rms, wav_bytes
+            return Transcription(raw_rms=raw_rms)
+        return Transcription(text, raw_rms, wav_bytes, self._verifier.confidence(text, norm_arr, sample_rate))
