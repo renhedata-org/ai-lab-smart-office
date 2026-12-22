@@ -235,6 +235,7 @@ class TestPoseAndSafetyTrackers(unittest.TestCase):
         self.assertTrue(falls(track(0.10, 0.35, dx=0.11)))  # slanted by the ceiling camera
         self.assertFalse(falls(track(0.18, 0.40, power=1.0)))  # constant speed: a hand or a walker
         self.assertFalse(falls(track(0.15, 1.0)))  # too slow
+        self.assertFalse(falls(track(0.206, 0.13)))  # faster than gravity: unrelated movements joined
         self.assertFalse(falls(track(0.02, 0.10)))  # too short
         self.assertFalse(falls(track(0.05, 0.20, dx=0.12)))  # sideways
         self.assertFalse(falls(track(-0.10, 0.30)))  # upwards

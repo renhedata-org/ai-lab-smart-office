@@ -544,7 +544,7 @@ class DeskDropWatcher:
 
     An object leaves the desk outline as soon as it falls, so motion is followed in the area swept below
     the desk; only the start has to be on it. A candidate becomes an alert only when, after the motion
-    stops, something new is lying at the landing point.
+    stops, something new is lying at the landing point and nobody passed through it in the meantime.
     """
 
     BELOW_DESK = 0.35  # how far below the desk outline a fall is followed (frame heights)
@@ -556,6 +556,9 @@ class DeskDropWatcher:
     VERIFY_SEC = 1.8
     MIN_LANDING_CHANGE = 14.0
     REPEAT_SEC = 5.0
+    HISTORY_SEC = 0.6
+    MAX_VELOCITY = 1.2  # frame heights per second; faster means two unrelated movements were joined
+    PERSON_MARGIN = 0.2  # chairs people sit on move with them; share of the person box added on each side
 
     def __init__(self, zone_name: str, polygon: list[list[float]]) -> None:
         self.zone_name = zone_name
@@ -564,12 +567,14 @@ class DeskDropWatcher:
         self._crop: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._path_mask = None
         self._history: deque[tuple[float, Any]] = deque()
+        self._people: deque[tuple[float, list[dict[str, Any]]]] = deque()
         self._tracks: list[_DropTrack] = []
         self._pending: list[_PendingLanding] = []
         self._last_alert_ts = -1e9
 
     def reset_baseline(self) -> None:
         self._history.clear()
+        self._people.clear()
         self._tracks.clear()
         self._pending.clear()
 
@@ -626,7 +631,7 @@ class DeskDropWatcher:
         ok = (
             dy >= 0.06 - 0.04 * sens  # sens=0.50 -> 4% of the frame height
             and dx <= 1.3 * dy  # ceiling cameras see a vertical fall as a slanted one
-            and velocity >= 0.26 - 0.16 * sens
+            and 0.26 - 0.16 * sens <= velocity <= DeskDropWatcher.MAX_VELOCITY
             and first_half <= 0.45
         )
         return ok, meta
@@ -668,15 +673,21 @@ class DeskDropWatcher:
             )
         return boxes
 
-    def _landing_change(self, pending: _PendingLanding, person_boxes: list[dict[str, Any]]) -> float:
+    def _landing_change(self, pending: _PendingLanding) -> float:
         """Gray change of an object-sized patch at the landing point, from before the fall to after it settled."""
         import numpy as np
 
         _, px, py, _ = pending.track.points[-2]
         _, cx, cy, box = pending.track.points[-1]
+        # Someone passing through carries things and shifts chairs, which also changes the picture there
+        since = pending.track.points[0][0] - self.HISTORY_SEC
+        reach = 0.5 + self.PERSON_MARGIN
         if any(
-            float(pb["x1"]) <= cx <= float(pb["x2"]) and float(pb["y1"]) <= cy <= float(pb["y2"])
-            for pb in person_boxes
+            abs(cx - (float(pb["x1"]) + float(pb["x2"])) / 2) <= reach * (float(pb["x2"]) - float(pb["x1"]))
+            and abs(cy - (float(pb["y1"]) + float(pb["y2"])) / 2) <= reach * (float(pb["y2"]) - float(pb["y1"]))
+            for ts, people in self._people
+            if ts >= since
+            for pb in people
         ):
             return 0.0
         # Reflections slide across glossy desk tops; an object that fell is no longer above the desk
@@ -713,6 +724,9 @@ class DeskDropWatcher:
         self._ensure_mask(h, w)
         x1, y1, x2, y2 = self._crop
         gray = gray[y1:y2, x1:x2]
+        self._people.append((now_ts, person_boxes))
+        while now_ts - self._people[0][0] > self.HISTORY_SEC + self.MAX_TRACK_SEC + self.TRACK_GAP_SEC + self.VERIFY_SEC:
+            self._people.popleft()
         if len(self._history) < 4:
             self._history.append((now_ts, gray))
             return None
@@ -748,7 +762,7 @@ class DeskDropWatcher:
         self._tracks = open_tracks
 
         self._history.append((now_ts, gray))
-        while len(self._history) > 4 and (now_ts - self._history[0][0]) > 0.6:
+        while len(self._history) > 4 and (now_ts - self._history[0][0]) > self.HISTORY_SEC:
             self._history.popleft()
 
         waiting: list[_PendingLanding] = []
@@ -760,7 +774,7 @@ class DeskDropWatcher:
             if since < self.VERIFY_SEC:
                 waiting.append(p)
                 continue
-            change = self._landing_change(p, person_boxes)
+            change = self._landing_change(p)
             if event is not None or change < self.MIN_LANDING_CHANGE or (now_ts - self._last_alert_ts) < self.REPEAT_SEC:
                 continue
             self._last_alert_ts = now_ts
